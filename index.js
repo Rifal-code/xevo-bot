@@ -801,12 +801,28 @@ async function requestPairing(phoneNumber) {
     let session
     try {
       const existing = sessions.get(number)
-      if (existing && (existing.connected || existing.state?.creds?.registered)) {
+      const authExists = fs.existsSync(getSessionPath(number))
+      // Hapus sesi stale dari memory jika:
+      // 1. Auth folder tidak ada di disk, ATAU
+      // 2. Sesi tidak connected (connection dropped) meskipun auth ada
+      if (existing && (!authExists || !existing.connected)) {
+        console.log(`🧹 [Pairing] Sesi stale di memory untuk ${number} (auth=${authExists}, connected=${existing.connected}). Menghapus...`)
+        sessions.delete(number)
+        // Hapus auth folder juga jika ada, agar pairing dimulai fresh
+        if (authExists) {
+          try { await fs.promises.rm(getSessionPath(number), { recursive: true, force: true }) } catch {}
+          console.log(`🗑️ Auth folder dihapus untuk re-pairing: ${number}`)
+        }
+      }
+      const currentExisting = (authExists && existing?.connected) ? existing : null
+      if (currentExisting && (currentExisting.connected || currentExisting.state?.creds?.registered)) {
         throw new Error('Nomor ini sudah tertaut. Logout/hapus session lama terlebih dahulu jika ingin menautkan ulang.')
       }
 
       // Bersihkan sisa sesi/folder auth yang belum terdaftar agar setiap request pairing selalu fresh
-      if (existing || fs.existsSync(getSessionPath(number))) {
+      // Skip jika sesi sudah dihapus dari memory (stale) — langsung buat baru
+      const sessionWasStale = existing && (!authExists || !existing.connected)
+      if (!sessionWasStale && (authExists || fs.existsSync(getSessionPath(number)))) {
         let alreadyRegistered = false
         try {
           const creds = JSON.parse(await fs.promises.readFile(path.join(getSessionPath(number), 'creds.json'), 'utf8'))
