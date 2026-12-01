@@ -50,7 +50,9 @@ process.on('unhandledRejection', (reason) => {
   console.error('⚠️ [Engine unhandledRejection]:', reason?.message || reason)
 })
 
-const { requestPairing, getPairingStatus, listSessions, removeSession, disconnectSession, reconnectSession } = require('./index.js')
+const { requestPairing, getPairingStatus, listSessions, removeSession, disconnectSession, reconnectSession, shutdown } = require('./index.js')
+const { maskNumber, maskText } = require('./lib/log-redact.js')
+const authGuard = require('./lib/auth-guard.js')
 
 const PORT = Number(process.env.PORT) || 5004
 const PUBLIC = path.join(__dirname, 'public')
@@ -91,7 +93,7 @@ function authUser(req) {
     if (item) webTokens.delete(token)
     return null
   }
-  item.expires = Date.now() + 1000 * 60 * 60 * 24 * 7
+  item.expires = Date.now() + 1000 * 60 * 60 * 24 * (item.guest ? 1 : 7)
   return item.user
 }
 function cleanChatMessage(v) {
@@ -99,18 +101,51 @@ function cleanChatMessage(v) {
 }
 
 const ENGINE_INTERNAL_SECRET = process.env.ENGINE_INTERNAL_SECRET || 'xevo_engine_secret_key_2026'
+if (!process.env.ENGINE_INTERNAL_SECRET) {
+  console.warn('⚠️ [Security] ENGINE_INTERNAL_SECRET tidak diset. Memakai fallback internal; segera set env var ini di Railway.')
+}
+
+function identifyRequest(req) {
+  return authGuard.identify(req, { secret: ENGINE_INTERNAL_SECRET, tokens: webTokens })
+}
+
+function touchToken(ctx) {
+  if (ctx?.token && webTokens.has(ctx.token)) {
+    const item = webTokens.get(ctx.token)
+    item.expires = Date.now() + 1000 * 60 * 60 * 24 * (ctx.type === 'guest' ? 1 : 7)
+  }
+}
 
 function isAuthorized(req) {
-  const secretHeader = req.headers['x-engine-secret']
-  if (secretHeader && secretHeader === ENGINE_INTERNAL_SECRET) return true
-  const auth = String(req.headers.authorization || '')
-  if (auth === `Bearer ${ENGINE_INTERNAL_SECRET}`) return true
-  const user = authUser(req)
-  if (user) return true
-  return false
+  const ctx = identifyRequest(req)
+  if (!ctx) return false
+  touchToken(ctx)
+  return true
+}
+
+function authorizeManage(req) {
+  const ctx = identifyRequest(req)
+  if (!ctx) return { ok: false, status: 401, message: 'Unauthorized.' }
+  if (!authGuard.canManageSessions(ctx)) {
+    return { ok: false, status: 403, message: 'Guest token tidak boleh mengubah sesi. Login diperlukan.' }
+  }
+  touchToken(ctx)
+  return { ok: true, ctx }
 }
 if (!fs.existsSync(USERS_FILE)) writeJson(USERS_FILE, [])
 if (!fs.existsSync(CHAT_FILE)) writeJson(CHAT_FILE, [])
+
+// RC-5: bound memory used by rate limiting and session tokens.
+const sweepTimer = setInterval(() => {
+  const now = Date.now()
+  for (const [token, item] of webTokens.entries()) {
+    if (!item.expires || item.expires < now) webTokens.delete(token)
+  }
+  for (const [ip, item] of rate.entries()) {
+    if (!item.reset || item.reset < now - 60000) rate.delete(ip)
+  }
+}, 5 * 60 * 1000)
+if (typeof sweepTimer.unref === 'function') sweepTimer.unref()
 
 
 function getDashboardConfig() {
@@ -179,7 +214,7 @@ const server = http.createServer(async (req, res) => {
     const id = crypto.randomUUID()
     const username = 'Guest-' + crypto.randomBytes(3).toString('hex').toUpperCase()
     const token = crypto.randomBytes(32).toString('hex')
-    webTokens.set(token, { user:{ id, username }, expires:Date.now()+1000*60*60*24 })
+    webTokens.set(token, { user:{ id, username }, expires:Date.now()+1000*60*60*24, guest:true })
     res.writeHead(200, {
       'Content-Type':'application/json; charset=utf-8',
       'Cache-Control':'no-store',
@@ -275,21 +310,33 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/sessions') {
-    if (!isAuthorized(req)) {
+    const ctx = identifyRequest(req)
+    if (!ctx) {
       return send(res, 401, JSON.stringify({ success: false, message: 'Unauthorized. Akses dashboard atau service token diperlukan.' }))
     }
-    return send(res, 200, JSON.stringify({ success: true, sessions: listSessions() }))
+    touchToken(ctx)
+    const sessions = listSessions()
+    // RC-5: only the internal service token sees full numbers. Guests and
+    // legacy dashboard users receive masked PII.
+    const canSeeRaw = authGuard.canSeeRawNumbers(ctx)
+    const payload = canSeeRaw ? sessions : sessions.map(s => ({ ...s, number: maskNumber(s.number) }))
+    return send(res, 200, JSON.stringify({ success: true, sessions: payload }))
   }
 
   if ((req.method === 'DELETE' || req.method === 'POST') && url.pathname.startsWith('/api/sessions/')) {
-    if (!isAuthorized(req)) {
-      return send(res, 401, JSON.stringify({ success: false, message: 'Unauthorized.' }))
+    const auth = authorizeManage(req)
+    if (!auth.ok) {
+      return send(res, auth.status, JSON.stringify({ success: false, message: auth.message }))
     }
-    const parts = url.pathname.split('/')
-    const sessionNum = parts[3]
-    const action = parts[4]
-    if (!sessionNum) {
+    const parts = url.pathname.split('/').filter(Boolean)
+    const sessionNum = parts[2]
+    const action = parts[3]
+    if (!sessionNum || !/^\d{8,15}$/.test(sessionNum)) {
       return send(res, 400, JSON.stringify({ success: false, message: 'Nomor sesi tidak valid.' }))
+    }
+    // RC-5: unknown actions used to fall through to DELETE. Reject them.
+    if (action && !['reconnect', 'disconnect', 'delete'].includes(action)) {
+      return send(res, 400, JSON.stringify({ success: false, message: 'Aksi sesi tidak dikenal.' }))
     }
     try {
       if (action === 'reconnect') {
@@ -303,6 +350,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, JSON.stringify({ success: true, message: 'Sesi berhasil dihapus.' }))
       }
     } catch (err) {
+      console.error('❌ Session API:', maskText(err?.message || err))
       return send(res, 500, JSON.stringify({ success: false, message: err?.message || 'Gagal memproses sesi.' }))
     }
   }
@@ -324,6 +372,21 @@ const server = http.createServer(async (req, res) => {
       ramUsed: usedMem,
       ramTotal: totalMem,
       uptime: Math.floor(process.uptime()),
+    }))
+  }
+
+  if (req.method === 'GET' && (url.pathname === '/healthz' || url.pathname === '/api/health')) {
+    // RC-5: public, secret-free liveness probe. No PII, no PII-adjacent data.
+    const sessions = listSessions()
+    return send(res, 200, JSON.stringify({
+      ok: true,
+      status: 'healthy',
+      uptime: Math.floor(process.uptime()),
+      sessions: {
+        total: sessions.length,
+        connected: sessions.filter(s => s.connected).length,
+        registered: sessions.filter(s => s.registered).length
+      }
     }))
   }
 
@@ -399,8 +462,13 @@ const server = http.createServer(async (req, res) => {
       const result = await requestPairing(payload.number)
       return send(res, 200, JSON.stringify({ success: true, code: result.code, number: result.number }))
     } catch (err) {
-      console.error('❌ Pairing API:', err.message || err)
-      return send(res, 400, JSON.stringify({ success: false, message: err.message || 'Pairing gagal.' }))
+      console.error('❌ Pairing API:', maskText(err?.message || err))
+      const status = Number(err?.statusCode) || 400
+      return send(res, status, JSON.stringify({
+        success: false,
+        message: err?.message || 'Pairing gagal.',
+        code: err?.code || 'PAIRING_FAILED'
+      }))
     }
   }
 
@@ -435,4 +503,23 @@ const server = http.createServer(async (req, res) => {
   })
 })
 
+server.keepAliveTimeout = 65000
+server.headersTimeout = 66000
 server.listen(PORT, '0.0.0.0', () => console.log(`🌐 Xevo Dashboard listening on port ${PORT}`))
+
+let shuttingDown = false
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return
+  shuttingDown = true
+  console.log(`🛑 [Server] ${signal} diterima. Menutup HTTP server dan sesi WhatsApp...`)
+  try { server.close() } catch { }
+  try {
+    await shutdown(signal)
+  } catch (err) {
+    console.error('❌ [Server] Gagal shutdown rapi:', maskText(err?.message || err))
+  }
+  const force = setTimeout(() => process.exit(0), 3000)
+  if (typeof force.unref === 'function') force.unref()
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'))
+process.on('SIGINT', () => gracefulShutdown('SIGINT'))

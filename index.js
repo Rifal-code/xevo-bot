@@ -4,6 +4,7 @@
 */
 const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 const baileys = require('@whiskeysockets/baileys')
 const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } = baileys
 const Browsers = baileys.Browsers || {
@@ -13,42 +14,32 @@ const Browsers = baileys.Browsers || {
 const pino = require('pino')
 const { Boom } = require('@hapi/boom')
 const { smsg, makeWASocket: makeWASocketSimple } = require('./lib/msg.js')
+const { installConsoleGuards, maskNumber, maskText, flushSuppressedCounts } = require('./lib/log-redact.js')
+const { isTerminalStatus, terminalStatusReason, computeBackoffMs, STABLE_RESET_MS } = require('./lib/reconnect-policy.js')
+const authState = require('./lib/auth-state.js')
+const { getDispatcher, isHeavyCommand, normalizeCommand } = require('./lib/task-queue.js')
 let handleMessage = require('./Xevo.js')
 
-// Filter error berisik dari libsignal internal (Bad MAC / MessageCounterError / ratchet failure)
-// agar tidak mencemari log Railway dan tidak memicu warning merah palsu.
-const _origConsoleError = console.error
-const _origConsoleWarn = console.warn
-
-console.error = function (...args) {
-  const msg = args.map(a => (a && a.stack ? a.stack : String(a || ''))).join(' ')
-  if (
-    msg.includes('Bad MAC') ||
-    msg.includes('MessageCounterError') ||
-    msg.includes('Failed to decrypt message with any known session') ||
-    msg.includes('session_cipher.js') ||
-    msg.includes('queue_job.js') ||
-    msg.includes('Session error:')
-  ) {
-    return
-  }
-  _origConsoleError.apply(console, args)
-}
-
-console.warn = function (...args) {
-  const msg = args.map(a => String(a || '')).join(' ')
-  if (msg.includes('Failed to newsletter follow, unexpected response structure')) {
-    return
-  }
-  _origConsoleWarn.apply(console, args)
-}
+// RC-5: suppress libsignal key material (rootKey/chainKey/privKey) from logs.
+installConsoleGuards()
 
 process.on('uncaughtException', (err) => {
-  console.error('⚠️ [Engine uncaughtException]:', err?.message || err)
+  console.error('⚠️ [Engine uncaughtException]:', maskText(err?.message || err))
 })
 process.on('unhandledRejection', (reason) => {
-  console.error('⚠️ [Engine unhandledRejection]:', reason?.message || reason)
+  console.error('⚠️ [Engine unhandledRejection]:', maskText(reason?.message || reason))
 })
+
+// Keep suppressed decrypt errors observable without flooding the log.
+const SUPPRESSED_SUMMARY_MS = 5 * 60 * 1000
+const suppressedSummaryTimer = setInterval(() => {
+  const counts = flushSuppressedCounts()
+  const total = Object.values(counts).reduce((a, b) => a + b, 0)
+  if (total > 0) {
+    console.log(`📉 [LogGuard] ${total} baris sensitif/berisik disembunyikan: ${JSON.stringify(counts)}`)
+  }
+}, SUPPRESSED_SUMMARY_MS)
+if (typeof suppressedSummaryTimer.unref === 'function') suppressedSummaryTimer.unref()
 
 const AUTH_ROOT = path.join(__dirname, 'auth')
 const DATA_DIR = path.join(__dirname, 'data')
@@ -60,9 +51,12 @@ if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true })
 
 const SERVER_BOOT_TIME = Math.floor(Date.now() / 1000)
 const sessions = new Map()
+const sessionStarts = new Map() // single-flight startSession per number (RC-1)
 const pairingLocks = new Map()
 const pairingStatusMap = new Map()
 const messageStore = new Map() // Cache pesan untuk menangani retry/pre-key WhatsApp E2EE
+const authLocks = authState.createAuthLocks() // serialized auth mutations (RC-2)
+let engineShuttingDown = false
 
 // Cache & persist ID pesan untuk mencegah replay / duplikasi saat restart atau redeploy
 const processedMsgIds = new Set()
@@ -101,22 +95,32 @@ function storeMessage(keyId, message) {
   messageStore.set(keyId, message)
 }
 
-function isMessageProcessed(id) {
-  return processedMsgIds.has(id)
+function isMessageProcessed(number, id) {
+  if (!id) return false
+  // New entries are scoped per bot number; legacy bare IDs are still honoured
+  // temporarily so a rolling deploy does not replay old messages.
+  return processedMsgIds.has(`${number}:${id}`) || processedMsgIds.has(id)
 }
 
-function markMessageProcessed(id) {
+function markMessageProcessed(number, id) {
   if (!id) return
   if (processedMsgIds.size > 3000) {
     const firstKey = processedMsgIds.values().next().value
     processedMsgIds.delete(firstKey)
   }
-  processedMsgIds.add(id)
+  processedMsgIds.add(`${number}:${id}`)
   persistProcessedMsgIds()
 }
 
 const PAIRING_TIMEOUT_MS = Number(process.env.PAIRING_TIMEOUT_MS || 240000)
+const PAIRING_CODE_TIMEOUT_MS = Number(process.env.PAIRING_CODE_TIMEOUT_MS || 18000)
+const PAIRING_SOCKET_READY_MS = Number(process.env.PAIRING_SOCKET_READY_MS || 6000)
+const PAIRING_SOCKET_RETRY_DELAY_MS = Number(process.env.PAIRING_SOCKET_RETRY_DELAY_MS || 2000)
+const MAX_PAIRING_SOCKET_ATTEMPTS = 2
 const MAX_RECONNECT_ATTEMPTS = Number(process.env.MAX_RECONNECT_ATTEMPTS || 5)
+// Reasons that are allowed to quarantine credentials marked registered=true.
+const AUTH_REMOVE_REASONS = new Set(['user_delete', 'logged_out_from_device'])
+const dispatcher = getDispatcher()
 
 // Cache versi WhatsApp Web di memori (TTL 6 jam) agar tidak fetch berulang kali saat startup/pairing
 const FALLBACK_WA_VERSION = [2, 3000, 1056449320]
@@ -232,15 +236,15 @@ async function autoFollowChannels(conn, number) {
     try {
       await conn.newsletterFollow(jid)
       markChannelFollowed(number, jid)
-      console.log(`📢 Berhasil follow channel: ${jid} | akun ${number}`)
+      console.log(`📢 Berhasil follow channel: ${jid} | akun ${maskNumber(number)}`)
     } catch (err) {
       const msg = String(err?.message || err || '')
       // WhatsApp melempar 'unexpected response structure' jika akun sudah follow channel tersebut sebelumnya
       if (msg.includes('unexpected response structure') || msg.includes('already following')) {
         markChannelFollowed(number, jid)
-        console.log(`ℹ️ Akun ${number} sudah terdaftar mengikuti channel ${jid}`)
+        console.log(`ℹ️ Akun ${maskNumber(number)} sudah terdaftar mengikuti channel ${jid}`)
       } else {
-        console.log(`ℹ️ Lewati follow channel ${jid} untuk ${number}: ${msg.slice(0, 150)}`)
+        console.log(`ℹ️ Lewati follow channel ${jid} untuk ${maskNumber(number)}: ${maskText(msg).slice(0, 150)}`)
       }
     }
   }
@@ -274,6 +278,39 @@ function cleanNumber(phoneNumber) {
 
 function isValidNumber(number) {
   return /^\d{8,15}$/.test(number)
+}
+
+function peekCommandText(m) {
+  let msg = m?.message || {}
+  for (let i = 0; i < 4; i++) {
+    const next = msg.ephemeralMessage?.message ||
+      msg.viewOnceMessage?.message ||
+      msg.viewOnceMessageV2?.message ||
+      msg.documentWithCaptionMessage?.message
+    if (!next) break
+    msg = next
+  }
+  return msg.conversation ||
+    msg.extendedTextMessage?.text ||
+    msg.imageMessage?.caption ||
+    msg.videoMessage?.caption ||
+    msg.documentMessage?.caption ||
+    m?.text || ''
+}
+
+function peekCommand(text) {
+  const raw = String(text || '').trim()
+  if (!raw) return { name: '' }
+  const hasPrefix = /^[^\p{L}\p{N}\s]+/u.test(raw)
+  return { name: hasPrefix ? normalizeCommand(raw) : '' }
+}
+
+const lateMessageLogAt = new Map()
+function shouldLogLateMessage(number) {
+  const now = Date.now()
+  if (now - (lateMessageLogAt.get(number) || 0) < 60000) return false
+  lateMessageLogAt.set(number, now)
+  return true
 }
 
 function getSessionPath(number) {
@@ -344,15 +381,39 @@ function listSessions() {
     .sort((a, b) => a.number.localeCompare(b.number))
 }
 
-async function safeCloseSocket(conn) {
+function clearSessionTimers(session) {
+  if (!session) return
+  for (const key of ['reconnectTimeout', 'pairingTimeout', 'restartTimer', 'stableTimer']) {
+    if (session[key]) {
+      clearTimeout(session[key])
+      session[key] = null
+    }
+  }
+}
+
+async function safeCloseSocket(conn, session) {
+  clearSessionTimers(session)
   if (!conn) return
+  const closedByEnd = typeof conn.end === 'function'
+  if (session && session.conn === conn) session.conn = null
+
+  // Ask Baileys to close first so its internal handshake/listeners still run,
+  // then detach every listener. Detaching first would leave dangling sockets
+  // in some Baileys versions.
   try {
-    if (conn.ev?.removeAllListeners) conn.ev.removeAllListeners()
-    if (typeof conn.end === 'function') {
-      conn.end(undefined)
-    } else if (conn.ws?.close) {
+    if (closedByEnd) {
+      await Promise.resolve(conn.end(undefined)).catch(() => {})
+    } else if (conn.ws && !conn.ws.isClosed && !conn.ws.isClosing) {
       conn.ws.close()
     }
+  } catch { }
+
+  try {
+    if (conn.ws && !conn.ws.isClosed && !conn.ws.isClosing) conn.ws.close()
+  } catch { }
+  try {
+    if (conn.ev?.removeAllListeners) conn.ev.removeAllListeners()
+    if (conn.ws?.removeAllListeners) conn.ws.removeAllListeners()
   } catch { }
 }
 
@@ -364,25 +425,21 @@ async function disconnectSession(number) {
     session.manualDisconnect = true
     session.connected = false
     session.reconnecting = false
-    if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout)
-    if (session.pairingTimeout) clearTimeout(session.pairingTimeout)
-    await safeCloseSocket(session.conn)
+    await safeCloseSocket(session.conn, session)
   }
 
   sessions.delete(number)
   pairingLocks.delete(number)
-  console.log(`🔌 Sesi diputus sementara (kredensial auth dipertahankan): ${number}`)
+  sessionStarts.delete(number)
+  console.log(`🔌 Sesi diputus sementara (kredensial auth dipertahankan): ${maskNumber(number)}`)
 }
 
 async function reconnectSession(number) {
   number = cleanNumber(number)
-  const authPath = getSessionPath(number)
-  const credsPath = path.join(authPath, 'creds.json')
 
   let hasCreds = false
   try {
-    const creds = JSON.parse(await fs.promises.readFile(credsPath, 'utf8'))
-    hasCreds = creds?.registered === true
+    hasCreds = await authState.isRegistered(AUTH_ROOT, number)
   } catch {
     hasCreds = false
   }
@@ -394,9 +451,10 @@ async function reconnectSession(number) {
   const old = sessions.get(number)
   if (old) {
     old.removed = true
-    await safeCloseSocket(old.conn)
+    await safeCloseSocket(old.conn, old)
     sessions.delete(number)
   }
+  sessionStarts.delete(number)
 
   return await startSession(number)
 }
@@ -404,7 +462,6 @@ async function reconnectSession(number) {
 async function removeSession(number, reason = 'unknown') {
   number = cleanNumber(number)
   const session = sessions.get(number)
-  const authPath = getSessionPath(number)
 
   const currentPairing = pairingStatusMap.get(number)
   if (currentPairing && currentPairing.status !== 'connected') {
@@ -422,26 +479,35 @@ async function removeSession(number, reason = 'unknown') {
     session.removed = true
     session.connected = false
     session.reconnecting = false
-    if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout)
-    if (session.pairingTimeout) clearTimeout(session.pairingTimeout)
-    if (session.restartTimer) clearTimeout(session.restartTimer)
-    await safeCloseSocket(session.conn)
+    await safeCloseSocket(session.conn, session)
   }
 
   sessions.delete(number)
   pairingLocks.delete(number)
+  sessionStarts.delete(number)
 
-  try {
-    await fs.promises.rm(authPath, { recursive: true, force: true })
-    console.log(`🗑️ Session dihapus (${reason}): ${number}`)
-  } catch (err) {
-    console.error(`❌ Gagal menghapus auth (${number}):`, err)
+  // RC-2: automatic paths must never destroy registered credentials.
+  // Only explicit user delete / device logout may quarantine a registered folder.
+  const allowRegistered = AUTH_REMOVE_REASONS.has(reason) || reason.startsWith('logged_out')
+  const result = await authLocks.withLock(number, () =>
+    authState.quarantineAuthState(AUTH_ROOT, number, reason, { allowRegistered })
+  )
+
+  if (result.moved) {
+    console.log(`🗑️ Session dihapus (${reason}): ${maskNumber(number)} -> auth disimpan di karantina`)
+  } else if (result.reason === 'protected_registered') {
+    console.log(`🔒 [Auth] Auth terdaftar dipertahankan untuk ${maskNumber(number)} (reason=${reason}). Tidak dihapus otomatis.`)
+  } else if (result.reason === 'missing') {
+    console.log(`ℹ️ [Auth] Folder auth ${maskNumber(number)} sudah tidak ada (reason=${reason}).`)
+  } else {
+    console.warn(`⚠️ [Auth] Gagal mengarantina auth ${maskNumber(number)} (${result.reason || 'unknown'}).`)
   }
 }
 
-async function startSession(number, options = {}) {
+async function _startSession(number, options = {}) {
   number = cleanNumber(number)
   if (!isValidNumber(number)) throw new Error('Nomor WhatsApp tidak valid.')
+  if (engineShuttingDown) throw new Error('Engine sedang shutdown; sesi baru tidak dibuat.')
 
   const existing = sessions.get(number)
   if (existing?.conn && !existing.removed) return existing
@@ -453,6 +519,8 @@ async function startSession(number, options = {}) {
 
   const session = {
     number,
+    socketId: crypto.randomBytes(4).toString('hex'),
+    createdAt: Date.now(),
     conn: null,
     state,
     saveCreds,
@@ -460,12 +528,15 @@ async function startSession(number, options = {}) {
     connectedAt: 0, // Hanya diisi saat socket WhatsApp benar-benar 'open'
     reconnectTimeout: null,
     pairingTimeout: null,
+    pairingDeadline: 0,
+    stableTimer: null,
     reconnecting: false,
-    reconnectAttempts: 0,
+    reconnectAttempts: options.reconnectAttempts || 0,
     removed: false,
     pairedAt: options.pairedAt || 0,
     // Pending hanya untuk sesi baru yang sedang menunggu user memasukkan code.
     pendingPairing: options.pendingPairing === true,
+    pairingStage: options.pendingPairing === true ? 'socket_starting' : 'idle',
     restartScheduled: false,
     restartTimer: null
   }
@@ -498,11 +569,12 @@ async function startSession(number, options = {}) {
       const type = node?.attrs?.type
       const stage = (Array.isArray(node?.content) && node.content[0]?.attrs?.stage) || (node?.content?.attrs?.stage)
       if (session.pendingPairing || type === 'link_code_companion_reg' || type === 'companion_reg_refresh') {
-        console.log(`📡 [Pairing WS] Notification received (${number}): type=${type || 'unknown'} stage=${stage || 'none'}`)
+        console.log(`📡 [Pairing WS] Notification (${maskNumber(number)} sock=${session.socketId}): type=${type || 'unknown'} stage=${stage || 'none'}`)
       }
     })
     conn.ws.on('CB:iq,,pair-success', async () => {
-      console.log(`🎉 [Pairing WS] pair-success received (${number})! Handshake penautan berhasil.`)
+      console.log(`🎉 [Pairing WS] pair-success received (${maskNumber(number)} sock=${session.socketId})! Handshake penautan berhasil.`)
+      session.pairingStage = 'handshake_ok'
       session.pairedAt = Date.now()
       setPairingStatus(number, 'processing', 'Kode pairing diterima! Sedang memproses masuk ke WhatsApp...')
       if (session.state?.creds) {
@@ -512,6 +584,7 @@ async function startSession(number, options = {}) {
       session.pendingPairing = false
       if (session.pairingTimeout) clearTimeout(session.pairingTimeout)
       session.pairingTimeout = null
+      session.pairingDeadline = 0
 
       // WhatsApp server setelah update terbaru tidak otomatis menutup soket registrasi pairing.
       // Soket registrasi ini TIDAK BISA menerima CB:success ('open') karena Noise Handshake awal bertipe registrasi.
@@ -521,7 +594,7 @@ async function startSession(number, options = {}) {
       session.restartScheduled = true
       session.restartTimer = setTimeout(async () => {
         if (session.connected || session.removed) return
-        console.log(`🔄 [Pairing WS] Melakukan post-pairing restart agar login aktif (${number})...`)
+        console.log(`🔄 [Pairing WS] Melakukan post-pairing restart agar login aktif (${maskNumber(number)})...`)
         try {
           await session.saveCreds()
         } catch {}
@@ -533,7 +606,8 @@ async function startSession(number, options = {}) {
       }, 5000)
     })
     conn.ws.on('CB:failure', (node) => {
-      console.log(`⚠️ [Pairing WS] CB:failure received (${number}):`, node?.attrs?.reason || node?.attrs?.code || 'unknown')
+      const reason = node?.attrs?.reason || node?.attrs?.code || 'unknown'
+      console.log(`⚠️ [Pairing WS] CB:failure (${maskNumber(number)} sock=${session.socketId}): ${reason}`)
     })
   }
 
@@ -543,7 +617,7 @@ async function startSession(number, options = {}) {
     const res = await originalSendMessage(...args)
     if (res?.key?.id) {
       if (res.message) storeMessage(res.key.id, res.message)
-      markMessageProcessed(res.key.id)
+      markMessageProcessed(number, res.key.id)
     }
     return res
   }
@@ -565,15 +639,15 @@ async function startSession(number, options = {}) {
           storeMessage(msgId, m.message)
         }
 
-        // 1. Cegah eksekusi ulang pesan yang sudah pernah diproses di sesi ini maupun sesi sebelumnya
-        if (msgId && isMessageProcessed(msgId)) {
+        // 1. Dedup per sesi (RC-4): dua bot di grup yang sama tidak lagi saling menelan pesan.
+        if (msgId && isMessageProcessed(number, msgId)) {
           continue
         }
 
-        // 2. Jika sesi WhatsApp BELUM 'open' (masih proses handshake/sync histori lama),
-        // semua pesan yang masuk adalah antrean offline saat bot mati -> LANGSUNG ABAIKAN!
-        if (!session.connected || !session.connectedAt) {
-          if (msgId) markMessageProcessed(msgId)
+        // 2. Sesi yang belum pernah 'open' hanya menerima backlog offline -> abaikan.
+        //    Setelah pernah open, pesan tetap diproses agar command tidak hilang saat reconnect.
+        if (!session.connectedAt) {
+          if (msgId) markMessageProcessed(number, msgId)
           continue
         }
 
@@ -597,32 +671,51 @@ async function startSession(number, options = {}) {
 
         // Tolak pesan tanpa timestamp valid (NaN/0/negatif) karena bukan pesan chat interaktif realtime
         if (!msgTimestamp || isNaN(msgTimestamp) || msgTimestamp <= 0) {
-          if (msgId) markMessageProcessed(msgId)
+          if (msgId) markMessageProcessed(number, msgId)
           continue
         }
 
         const nowSeconds = Math.floor(Date.now() / 1000)
 
-        // 4. Abaikan pesan yang dikirim sebelum bot terhubung (pesan yang dikirim saat server restart/offline)
-        // Toleransi 30 detik untuk clock skew antara server dan WhatsApp
+        // 4. Abaikan pesan yang dikirim sebelum bot terhubung (backlog offline).
+        // Toleransi 30 detik untuk clock skew antara server dan WhatsApp.
         if (msgTimestamp < session.connectedAt - 30) {
-          if (msgId) markMessageProcessed(msgId)
+          if (msgId) markMessageProcessed(number, msgId)
           continue
         }
 
-        // 5. Abaikan pesan yang usianya sudah lebih dari 60 detik
-        if (nowSeconds - msgTimestamp > 60) {
-          if (msgId) markMessageProcessed(msgId)
-          continue
+        // 5. RC-4: pesan terlambat TIDAK lagi dibuang. Catat sampel agar terlihat di log.
+        const ageSeconds = nowSeconds - msgTimestamp
+        if (ageSeconds > 60 && shouldLogLateMessage(number)) {
+          console.log(`⏱️ [MSG] Pesan terlambat ${ageSeconds}s tetap diproses (${maskNumber(number)}).`)
         }
 
-        if (msgId) markMessageProcessed(msgId)
+        if (msgId) markMessageProcessed(number, msgId)
 
-        const processedMsg = await smsg(conn, m)
-        if (processedMsg) await handleMessage(conn, processedMsg)
+        const { name: commandName } = peekCommand(peekCommandText(m))
+        const priority = isHeavyCommand(commandName) ? 'heavy' : 'light'
+        const queueStartedAt = Date.now()
+
+        dispatcher.dispatch(number, {
+          priority,
+          label: commandName || 'text',
+          run: async () => {
+            const processedMsg = await smsg(conn, m)
+            if (!processedMsg) return
+            if (commandName) {
+              console.log(`📥 [CMD] .${commandName} (${maskNumber(number)}) lane=${priority}`)
+            }
+            await handleMessage(conn, processedMsg)
+            if (commandName) {
+              console.log(`✅ [CMD] .${commandName} (${maskNumber(number)}) ${Date.now() - queueStartedAt}ms`)
+            }
+          }
+        }).catch(err => {
+          console.error(`❌ [CMD] gagal (${maskNumber(number)}):`, maskText(err?.message || err))
+        })
       }
     } catch (err) {
-      console.error(`❌ messages.upsert error (${number}):`, err)
+      console.error(`❌ messages.upsert error (${maskNumber(number)}):`, maskText(err?.message || err))
     }
   })
 
@@ -634,11 +727,13 @@ async function startSession(number, options = {}) {
       // Setelah WhatsApp berhasil menautkan perangkat, sesi bukan lagi pending.
       if (session.state?.creds?.registered) {
         session.pendingPairing = false
+        session.pairingStage = 'registered'
         if (session.pairingTimeout) clearTimeout(session.pairingTimeout)
         session.pairingTimeout = null
+        session.pairingDeadline = 0
       }
     } catch (err) {
-      console.error(`❌ saveCreds error (${number}):`, err)
+      console.error(`❌ saveCreds error (${maskNumber(number)}):`, maskText(err?.message || err))
     }
   })
 
@@ -648,7 +743,7 @@ async function startSession(number, options = {}) {
     if (session.removed) return
 
     if (isNewLogin) {
-      console.log(`🎉 [Pairing Event] isNewLogin triggered (${number})`)
+      console.log(`🎉 [Pairing Event] isNewLogin triggered (${maskNumber(number)})`)
       session.pairedAt = Date.now()
       setPairingStatus(number, 'processing', 'Kode pairing diterima! Sedang memproses masuk ke WhatsApp...')
       if (session.state?.creds) {
@@ -658,29 +753,46 @@ async function startSession(number, options = {}) {
       session.pendingPairing = false
       if (session.pairingTimeout) clearTimeout(session.pairingTimeout)
       session.pairingTimeout = null
+      session.pairingDeadline = 0
       // Restart ditangani oleh handler CB:iq,,pair-success (single source, guard restartScheduled).
     }
 
     if (connection === 'open') {
       session.connected = true
       setPairingStatus(number, 'connected', 'WhatsApp berhasil terhubung!')
+      const wasConnectedBefore = session.connectedAt > 0
       session.connectedAt = Math.floor(Date.now() / 1000)
       session.reconnecting = false
-      session.reconnectAttempts = 0
       session.pendingPairing = false
+      session.pairingStage = 'connected'
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout)
       if (session.pairingTimeout) clearTimeout(session.pairingTimeout)
       if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null }
+      if (session.stableTimer) clearTimeout(session.stableTimer)
       session.reconnectTimeout = null
       session.pairingTimeout = null
-      console.log(`✅ Connected to WhatsApp: ${number}`)
+      session.pairingDeadline = 0
+
+      // RC-1: reset counter only after the socket has been stable for a while.
+      // A flapping socket therefore keeps its attempt counter and backs off.
+      session.stableTimer = setTimeout(() => {
+        if (!session.removed && session.connected) {
+          if (session.reconnectAttempts > 0) {
+            console.log(`🧷 [Connection] Stabil ${STABLE_RESET_MS / 1000}s, reset reconnect counter (${maskNumber(number)} sock=${session.socketId}).`)
+          }
+          session.reconnectAttempts = 0
+        }
+      }, STABLE_RESET_MS)
+      if (typeof session.stableTimer.unref === 'function') session.stableTimer.unref()
+
+      console.log(`✅ Connected to WhatsApp: ${maskNumber(number)} sock=${session.socketId}${wasConnectedBefore ? ' (reconnect)' : ''}`)
 
       // Follow channel dipindah ke background task setelah 15 detik
       // agar tidak mengganggu antrean paket handshake penautan perangkat yang baru selesai
       setTimeout(() => {
         if (session.connected && !session.removed) {
           autoFollowChannels(conn, number).catch(err => {
-            console.log(`ℹ️ [Channel Auto-Follow] (${number}):`, err?.message || err)
+            console.log(`ℹ️ [Channel Auto-Follow] (${maskNumber(number)}):`, maskText(err?.message || err))
           })
         }
       }, 15000)
@@ -690,20 +802,28 @@ async function startSession(number, options = {}) {
     if (connection === 'close') {
       session.connected = false
       const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode
+      const closeReason = maskText(lastDisconnect?.error?.message || lastDisconnect?.reason || 'unknown')
+        .replace(/[\r\n]+/g, ' ')
+        .slice(0, 200)
       const loggedOut = statusCode === DisconnectReason.loggedOut
       const restartRequired = statusCode === DisconnectReason.restartRequired
       const registered = !!session.state?.creds?.registered
+      const uptimeSeconds = session.connectedAt ? Math.max(0, Math.floor(Date.now() / 1000) - session.connectedAt) : 0
+
+      // RC-1: always record why the socket went away. Without this line the
+      // reconnect cycle was invisible in production logs.
+      console.log(`🔌 [Connection] close ${maskNumber(number)} sock=${session.socketId} code=${statusCode || 'unknown'} registered=${registered} wasConnected=${uptimeSeconds}s reason="${closeReason}"`)
 
       // User sengaja menekan PUTUS di dashboard: jangan reconnect otomatis dan JANGAN hapus auth
       if (session.manualDisconnect) {
-        console.log(`🔌 Sesi ${number} dimatikan manual oleh pengguna (kredensial auth aman).`)
+        console.log(`🔌 Sesi ${maskNumber(number)} dimatikan manual oleh pengguna (kredensial auth aman).`)
         return
       }
 
       // Saat pairing, WhatsApp sering memicu disconnect (428, 408, 515, connectionClosed) saat bertukar kunci.
       // JANGAN hapus sesi pada event disconnect tersebut — biarkan reconnect agar penautan selesai.
       if (session.pendingPairing) {
-        console.log(`🔄 [Pairing] connection.update (${number}): statusCode=${statusCode || 'unknown'}, registered=${registered}`)
+        console.log(`🔄 [Pairing] connection.update (${maskNumber(number)}): stage=${session.pairingStage} statusCode=${statusCode || 'unknown'}, registered=${registered}`)
       }
 
       // 1. Jika pengguna benar-benar log out dari WhatsApp ponsel setelah terhubung (401)
@@ -711,9 +831,9 @@ async function startSession(number, options = {}) {
         // Proteksi transisi handshake: Jangan hapus jika baru saja menyelesaikan handshake (dalam 30 detik terakhir),
         // karena itu adalah sinyal transisi socket registrasi ke login reconnect, bukan user mengklik logout manual di HP.
         if (session.pairedAt && (Date.now() - session.pairedAt < 30000)) {
-          console.log(`🔄 [Pairing] Mengabaikan kode 401 untuk ${number} karena baru saja handshake (transisi reconnect).`)
+          console.log(`🔄 [Pairing] Mengabaikan kode 401 untuk ${maskNumber(number)} karena baru saja handshake (transisi reconnect).`)
         } else {
-          console.log(`🗑️ Hapus sesi ${number}: logged_out_from_device`)
+          console.log(`🗑️ Hapus sesi ${maskNumber(number)}: logged_out_from_device`)
           await removeSession(number, 'logged_out_from_device')
           return
         }
@@ -727,22 +847,32 @@ async function startSession(number, options = {}) {
       // agar bot menyelesaikan companion login node handshake.
       if (session.pendingPairing) {
         if (loggedOut) {
-          console.log(`🗑️ Hapus sesi pairing ${number}: loggedOut (401)`)
+          console.log(`🗑️ Hapus sesi pairing ${maskNumber(number)}: loggedOut (401)`)
           await removeSession(number, 'pairing_logged_out')
           return
         }
 
         if (!session.pairedAt && !registered) {
-          console.log(`⚠️ Sesi pairing ${number} terputus sebelum kode dimasukkan (statusCode=${statusCode || 'unknown'}). Menghapus sesi pairing agar tidak terjadi loop zombie.`)
+          console.log(`⚠️ Sesi pairing ${maskNumber(number)} terputus sebelum kode dimasukkan (statusCode=${statusCode || 'unknown'}). Menghapus sesi pairing agar tidak terjadi loop zombie.`)
           await removeSession(number, `pairing_dropped_before_handshake_${statusCode || 'unknown'}`)
           return
         }
 
-        console.log(`🔄 [Pairing] Menjaga sesi ${number} tetap aktif untuk transisi login handshake (statusCode=${statusCode || 'unknown'}). Menjadwalkan reconnect...`)
+        console.log(`🔄 [Pairing] Menjaga sesi ${maskNumber(number)} tetap aktif untuk transisi login handshake (statusCode=${statusCode || 'unknown'}). Menjadwalkan reconnect...`)
       } else if (!registered) {
         // Sesi biasa (bukan pairing aktif) yang belum pernah tertaut dan socket terputus
-        console.log(`🗑️ Hapus sesi ${number}: unlinked_and_unregistered (code=${statusCode || 'unknown'})`)
+        console.log(`🗑️ Hapus sesi ${maskNumber(number)}: unlinked_and_unregistered (code=${statusCode || 'unknown'})`)
         await removeSession(number, `unlinked_and_unregistered (code=${statusCode || 'unknown'})`)
+        return
+      }
+
+      // 3. RC-1: terminal disconnect reasons must not loop forever.
+      // Auth is preserved so an operator can inspect/re-pair deliberately.
+      if (registered && !loggedOut && !session.pendingPairing && isTerminalStatus(statusCode)) {
+        const reason = terminalStatusReason(statusCode)
+        session.reconnecting = false
+        setPairingStatus(number, 'failed', `Koneksi dihentikan (${reason}). Kredensial auth dipertahankan.`, reason)
+        console.log(`⛔ [Connection] Reconnect otomatis dihentikan untuk ${maskNumber(number)}: ${reason} (code=${statusCode}). Auth TIDAK dihapus.`)
         return
       }
 
@@ -752,37 +882,68 @@ async function startSession(number, options = {}) {
       session.reconnectAttempts += 1
 
       if (session.reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
-        console.log(`⏸️ Reconnect otomatis dijeda untuk ${number}. Kredensial auth tetap disimpan.`)
+        console.log(`⏸️ Reconnect otomatis dijeda untuk ${maskNumber(number)} setelah ${MAX_RECONNECT_ATTEMPTS} percobaan. Kredensial auth tetap disimpan.`)
         session.reconnecting = false
+        setPairingStatus(number, 'failed', 'Koneksi tidak stabil. Kredensial auth dipertahankan untuk reconnect manual.', 'max_reconnect_attempts')
         return
       }
 
       // Reconnect sangat cepat (500ms) jika restartRequired (515), saat pendingPairing, atau baru saja handshake paired,
       // agar tidak kehilangan window pertukaran kunci dari WhatsApp HP.
       const isFreshPair = session.pairedAt && (Date.now() - session.pairedAt < 30000)
-      const reconnectDelay = (restartRequired || session.pendingPairing || isFreshPair)
-        ? 500
-        : 3000 + Math.floor(Math.random() * 4000)
+      const fastReconnect = !!(restartRequired || session.pendingPairing || isFreshPair)
+      const reconnectDelay = computeBackoffMs(session.reconnectAttempts, { fast: fastReconnect })
+
+      console.log(`🔁 [Connection] Reconnect ${maskNumber(number)} dalam ${reconnectDelay}ms (attempt=${session.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}${fastReconnect ? ', fast' : ''}).`)
 
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout)
       session.reconnectTimeout = setTimeout(async () => {
         if (session.removed || session.manualDisconnect) return
         const keepPendingPairing = session.pendingPairing && !session.pairedAt
-        const preservedPairingTimeout = session.pairingTimeout
+        const preservedDeadline = keepPendingPairing ? (session.pairingDeadline || 0) : 0
+        const nextAttempt = session.reconnectAttempts
         session.pairingTimeout = null
+        session.pairingDeadline = 0
 
-        // Pastikan soket lama ditutup bersih agar tidak ada duplikasi koneksi
-        try { session.conn?.ws?.close?.() } catch {}
-        try { session.conn?.end?.() } catch {}
-
+        // Tutup soket lama dengan benar (listener + timer ikut dibersihkan).
+        session.removed = true
+        await safeCloseSocket(session.conn, session)
         sessions.delete(number)
+
         try {
-          const newSession = await startSession(number, { pendingPairing: keepPendingPairing, pairedAt: session.pairedAt })
-          if (keepPendingPairing && preservedPairingTimeout && !newSession.pairingTimeout) {
-            newSession.pairingTimeout = preservedPairingTimeout
+          const newSession = await startSession(number, {
+            pendingPairing: keepPendingPairing,
+            pairedAt: session.pairedAt,
+            reconnectAttempts: nextAttempt
+          })
+          // Re-arm the pairing deadline on the fresh session instead of moving
+          // an already-cleared timer handle (which would silently die).
+          if (keepPendingPairing && preservedDeadline > Date.now() && !newSession.pairedAt && !newSession.connected) {
+            const remaining = preservedDeadline - Date.now()
+            newSession.pairingDeadline = preservedDeadline
+            newSession.pairingTimeout = setTimeout(() => {
+              const current = sessions.get(number)
+              if (current && !current.connected && !current.state?.creds?.registered) {
+                removeSession(number, 'pairing_timeout').catch(() => {})
+              }
+            }, remaining)
+            if (typeof newSession.pairingTimeout.unref === 'function') newSession.pairingTimeout.unref()
           }
         } catch (err) {
-          console.error(`❌ Gagal reconnect sesi ${number}:`, err?.message || err)
+          console.error(`❌ Gagal reconnect sesi ${maskNumber(number)}:`, maskText(err?.message || err))
+          if (nextAttempt < MAX_RECONNECT_ATTEMPTS) {
+            const delay = computeBackoffMs(nextAttempt + 1)
+            console.log(`🔁 [Connection] Retry start ulang ${maskNumber(number)} dalam ${delay}ms (attempt=${nextAttempt + 1}/${MAX_RECONNECT_ATTEMPTS}).`)
+            const retryTimer = setTimeout(() => {
+              if (sessions.has(number)) return
+              startSession(number, {
+                pendingPairing: keepPendingPairing,
+                pairedAt: session.pairedAt,
+                reconnectAttempts: nextAttempt + 1
+              }).catch(e => console.error(`❌ Retry reconnect gagal ${maskNumber(number)}:`, maskText(e?.message || e)))
+            }, delay)
+            if (typeof retryTimer.unref === 'function') retryTimer.unref()
+          }
         }
       }, reconnectDelay)
     }
@@ -791,59 +952,125 @@ async function startSession(number, options = {}) {
   return session
 }
 
+async function startSession(number, options = {}) {
+  number = cleanNumber(number)
+  if (!isValidNumber(number)) throw new Error('Nomor WhatsApp tidak valid.')
+
+  // RC-1 single-flight: concurrent start attempts for the same number reuse
+  // one initialization promise and therefore one socket.
+  const inFlight = sessionStarts.get(number)
+  if (inFlight) return inFlight
+
+  const job = _startSession(number, options).finally(() => {
+    if (sessionStarts.get(number) === job) sessionStarts.delete(number)
+  })
+  sessionStarts.set(number, job)
+  return job
+}
+
+function pairingError(code, message, statusCode = 400) {
+  const err = new Error(message)
+  err.code = code
+  err.statusCode = statusCode
+  return err
+}
+
+/**
+ * RC-3: request a pairing code but abort as soon as the socket/session dies,
+ * instead of waiting for the full timeout on a dead socket.
+ */
+function waitForPairingCode(session, number, timeoutMs) {
+  let dropTimer = null
+  let timeoutTimer = null
+
+  const dropPromise = new Promise((_, reject) => {
+    dropTimer = setInterval(() => {
+      if (session.removed || sessions.get(number) !== session) {
+        reject(pairingError('PAIRING_SOCKET_CLOSED', 'Koneksi pairing terputus sebelum kode diterima. Silakan coba lagi.'))
+      }
+    }, 250)
+    if (typeof dropTimer.unref === 'function') dropTimer.unref()
+  })
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutTimer = setTimeout(() => {
+      reject(pairingError('PAIRING_CODE_TIMEOUT', `Permintaan pairing code ke WhatsApp timeout (${Math.round(timeoutMs / 1000)}s). Silakan coba lagi.`))
+    }, timeoutMs)
+    if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref()
+  })
+
+  return Promise.race([
+    session.conn.requestPairingCode(number),
+    dropPromise,
+    timeoutPromise
+  ]).finally(() => {
+    if (dropTimer) clearInterval(dropTimer)
+    if (timeoutTimer) clearTimeout(timeoutTimer)
+  })
+}
+
 async function requestPairing(phoneNumber) {
   const number = cleanNumber(phoneNumber)
-  if (!isValidNumber(number)) throw new Error('Nomor WhatsApp tidak valid. Gunakan format internasional, misalnya 628xxxxxxxxxx.')
+  if (!isValidNumber(number)) {
+    throw pairingError('INVALID_NUMBER', 'Nomor WhatsApp tidak valid. Gunakan format internasional, misalnya 628xxxxxxxxxx.')
+  }
 
+  // RC-3 single-flight pairing per number.
   if (pairingLocks.has(number)) return pairingLocks.get(number)
 
   const job = (async () => {
-    let session
+    let session = null
+    const startedAt = Date.now()
     try {
       const existing = sessions.get(number)
-      const authExists = fs.existsSync(getSessionPath(number))
-      // Hapus sesi stale dari memory jika:
-      // 1. Auth folder tidak ada di disk, ATAU
-      // 2. Sesi tidak connected (connection dropped) meskipun auth ada
-      if (existing && (!authExists || !existing.connected)) {
-        console.log(`🧹 [Pairing] Sesi stale di memory untuk ${number} (auth=${authExists}, connected=${existing.connected}). Menghapus...`)
+      const authPath = getSessionPath(number)
+      const authExists = fs.existsSync(authPath)
+      const creds = authExists ? await authState.readCreds(AUTH_ROOT, number) : null
+      const diskRegistered = creds?.registered === true
+      const memRegistered = existing?.state?.creds?.registered === true
+
+      // RC-2: a registered session must NEVER be wiped by a new pairing request.
+      // This was the exact race that destroyed valid credentials while reconnecting.
+      if (diskRegistered || memRegistered) {
+        console.log(`🔒 [Pairing] Menolak pairing ${maskNumber(number)}: kredensial terdaftar masih ada (connected=${!!existing?.connected}).`)
+        throw pairingError(
+          'PAIRING_ALREADY_LINKED',
+          'Nomor ini sudah tertaut. Putuskan/hapus sesi lama terlebih dahulu jika ingin menautkan ulang.'
+        )
+      }
+
+      // Only non-registered leftovers are cleaned, serialized per number.
+      if (existing) {
+        console.log(`🧹 [Pairing] Membersihkan sesi belum-tertaut dari memory (${maskNumber(number)}).`)
+        existing.removed = true
+        await safeCloseSocket(existing.conn, existing)
         sessions.delete(number)
-        // Hapus auth folder juga jika ada, agar pairing dimulai fresh
-        if (authExists) {
-          try { await fs.promises.rm(getSessionPath(number), { recursive: true, force: true }) } catch {}
-          console.log(`🗑️ Auth folder dihapus untuk re-pairing: ${number}`)
+      }
+      sessionStarts.delete(number)
+
+      if (authExists) {
+        const quarantined = await authLocks.withLock(number, () =>
+          authState.quarantineAuthState(AUTH_ROOT, number, 'fresh_pairing_request', { allowRegistered: false })
+        )
+        if (quarantined.moved) {
+          console.log(`🧹 [Pairing] Auth belum-tertaut dikarantina untuk ${maskNumber(number)}.`)
+        } else if (quarantined.reason === 'protected_registered') {
+          // Should not happen (checked above), but never delete in doubt.
+          throw pairingError('PAIRING_ALREADY_LINKED', 'Nomor ini sudah tertaut. Putuskan/hapus sesi lama terlebih dahulu.')
         }
       }
-      const currentExisting = (authExists && existing?.connected) ? existing : null
-      if (currentExisting && (currentExisting.connected || currentExisting.state?.creds?.registered)) {
-        throw new Error('Nomor ini sudah tertaut. Logout/hapus session lama terlebih dahulu jika ingin menautkan ulang.')
-      }
 
-      // Bersihkan sisa sesi/folder auth yang belum terdaftar agar setiap request pairing selalu fresh
-      // Skip jika sesi sudah dihapus dari memory (stale) — langsung buat baru
-      const sessionWasStale = existing && (!authExists || !existing.connected)
-      if (!sessionWasStale && (authExists || fs.existsSync(getSessionPath(number)))) {
-        let alreadyRegistered = false
-        try {
-          const creds = JSON.parse(await fs.promises.readFile(path.join(getSessionPath(number), 'creds.json'), 'utf8'))
-          alreadyRegistered = creds?.registered === true
-        } catch { }
-        if (alreadyRegistered) {
-          throw new Error('Nomor ini sudah tertaut. Logout/hapus session lama terlebih dahulu jika ingin menautkan ulang.')
-        }
-        await removeSession(number, 'fresh_pairing_request')
-      }
-
-      // Tunggu socket siap (WebSocket terbuka) sebelum meminta pairing code (polling 100ms agar responsif).
-      // Coba hingga 80x (8s) untuk lingkungan hosting yang lambat, dengan satu retry otomatis
-      // bila socket putus sebelum siap.
+      // RC-3: bounded readiness window (default 6s) + one retry. Worst case
+      // 6s + 2s + 6s + 18s code = ~32s, safely below the Web 40s timeout.
       let attempt = 0
       while (true) {
         attempt++
         session = await startSession(number, { pendingPairing: true })
+        session.pairingStage = 'socket_ready_wait'
 
         let socketReady = false
-        for (let i = 0; i < 80; i++) {
+        const maxPolls = Math.max(10, Math.ceil(PAIRING_SOCKET_READY_MS / 100))
+        for (let i = 0; i < maxPolls; i++) {
           if (session.removed || sessions.get(number) !== session) break
           if (session.conn?.ws?.isOpen) { socketReady = true; break }
           await new Promise(resolve => setTimeout(resolve, 100))
@@ -852,24 +1079,24 @@ async function requestPairing(phoneNumber) {
 
         if (socketReady && !session.removed && sessions.get(number) === session) break
 
-        // Socket putus sebelum siap — bersihkan dan coba sekali lagi (maks 2 percobaan total).
-        console.log(`⚠️ [Pairing] Socket belum siap (percobaan ${attempt}/2) untuk ${number}. Mencoba ulang...`)
+        console.log(`⚠️ [Pairing] Socket belum siap (percobaan ${attempt}/${MAX_PAIRING_SOCKET_ATTEMPTS}) untuk ${maskNumber(number)}.`)
         await removeSession(number, 'pairing_socket_not_ready_retry')
-        if (attempt >= 2) {
-          console.log(`❌ [Pairing] Gagal membuat kode untuk ${number} setelah ${attempt} percobaan. Socket putus sebelum siap.`)
-          throw new Error('Koneksi pairing ditutup sebelum kode dibuat. Silakan coba lagi.')
+        if (attempt >= MAX_PAIRING_SOCKET_ATTEMPTS) {
+          throw pairingError('PAIRING_SOCKET_NOT_READY', 'Koneksi pairing ditutup sebelum kode dibuat. Silakan coba lagi.')
         }
-        await new Promise(resolve => setTimeout(resolve, 3000))
+        await new Promise(resolve => setTimeout(resolve, PAIRING_SOCKET_RETRY_DELAY_MS))
       }
 
-      const code = await Promise.race([
-        session.conn.requestPairingCode(number),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Permintaan pairing code ke WhatsApp timeout (25s). Silakan coba lagi.')), 25000))
-      ])
-      if (!code) throw new Error('WhatsApp belum memberikan pairing code. Coba generate ulang beberapa detik lagi.')
+      session.pairingStage = 'code_requested'
+      const code = await waitForPairingCode(session, number, PAIRING_CODE_TIMEOUT_MS)
+      if (!code) {
+        throw pairingError('PAIRING_CODE_EMPTY', 'WhatsApp belum memberikan pairing code. Coba generate ulang beberapa detik lagi.')
+      }
 
-      // Mulai hitung masa berlaku kode (120s) SETELAH kode berhasil didapatkan
+      // Mulai hitung masa berlaku kode SETELAH kode berhasil didapatkan
+      session.pairingStage = 'awaiting_code'
       if (session.pairingTimeout) clearTimeout(session.pairingTimeout)
+      session.pairingDeadline = Date.now() + PAIRING_TIMEOUT_MS
       session.pairingTimeout = setTimeout(() => {
         const current = sessions.get(number)
         if (current && !current.connected && !current.state?.creds?.registered) {
@@ -878,12 +1105,18 @@ async function requestPairing(phoneNumber) {
       }, PAIRING_TIMEOUT_MS)
 
       setPairingStatus(number, 'waiting', 'Menunggu input kode di WhatsApp HP Anda...')
+      console.log(`🔑 [Pairing] Kode diterbitkan untuk ${maskNumber(number)} dalam ${Date.now() - startedAt}ms (sock=${session.socketId}).`)
 
       return { code, number }
     } catch (err) {
-      setPairingStatus(number, 'failed', err?.message || 'Gagal memproses kode pairing.')
-      // Jangan tinggalkan folder auth atau kartu session ketika generate code gagal.
-      await removeSession(number, 'pairing_request_failed')
+      const code = err?.code || 'PAIRING_FAILED'
+      setPairingStatus(number, 'failed', err?.message || 'Gagal memproses kode pairing.', code)
+      // RC-2: cleanup is quarantine-only and refuses registered credentials.
+      // Only clean up when the failed session is still the one registered in
+      // memory, otherwise a live registered socket could be torn down.
+      if (session && sessions.get(number) === session) {
+        await removeSession(number, `pairing_request_failed:${code}`)
+      }
       throw err
     }
   })()
@@ -900,21 +1133,38 @@ async function cleanupUnregisteredAuthFolders() {
   const entries = fs.readdirSync(AUTH_ROOT, { withFileTypes: true })
     .filter(x => x.isDirectory() && isValidNumber(x.name))
 
+  const now = Date.now()
   for (const entry of entries) {
-    const credsPath = path.join(AUTH_ROOT, entry.name, 'creds.json')
+    const dir = path.join(AUTH_ROOT, entry.name)
     let registered = false
+    let ageMs = 0
     try {
-      const creds = JSON.parse(await fs.promises.readFile(credsPath, 'utf8'))
+      const creds = JSON.parse(await fs.promises.readFile(path.join(dir, 'creds.json'), 'utf8'))
       registered = creds?.registered === true
+      const st = await fs.promises.stat(dir)
+      ageMs = now - st.mtimeMs
     } catch {
       registered = false
     }
 
+    // RC-2: do not destroy an in-progress pairing (recent folder) on boot;
+    // quarantine instead of permanent rm.
     if (!registered) {
-      await fs.promises.rm(path.join(AUTH_ROOT, entry.name), { recursive: true, force: true })
-      console.log(`🧹 Menghapus auth pairing yang belum tertaut: ${entry.name}`)
+      if (ageMs > 0 && ageMs < 5 * 60 * 1000) {
+        console.log(`⏭️ [Auth] Lewati folder pairing baru (<5 menit): ${maskNumber(entry.name)}`)
+        continue
+      }
+      const result = await authState.quarantineAuthState(AUTH_ROOT, entry.name, 'startup_unregistered', { allowRegistered: false })
+      if (result.moved) {
+        console.log(`🧹 Auth pairing belum tertaut dikarantina: ${maskNumber(entry.name)}`)
+      }
     }
   }
+
+  try {
+    const removed = await authState.cleanupQuarantine(AUTH_ROOT)
+    if (removed > 0) console.log(`🧹 ${removed} folder karantina auth lama dibersihkan.`)
+  } catch { }
 }
 
 async function connectExistingSessions() {
@@ -929,7 +1179,7 @@ async function connectExistingSessions() {
     try {
       await startSession(number)
     } catch (err) {
-      console.warn(`⚠️ Startup session skipped (${number}):`, err?.message || err)
+      console.warn(`⚠️ Startup session skipped (${maskNumber(number)}):`, maskText(err?.message || err))
     }
     // Beri jeda bertahap agar 30+ sesi tidak membebani CPU/Disk Railway secara bersamaan
     if (i < entries.length - 1) {
@@ -944,6 +1194,38 @@ async function connectExistingSessions() {
 
 // Pre-warm versi WhatsApp Web di background agar pairing request pertama langsung instan
 getCachedWaVersion().catch(() => {})
-connectExistingSessions().catch(err => console.error('❌ Startup error:', err))
+connectExistingSessions().catch(err => console.error('❌ Startup error:', maskText(err?.message || err)))
 
-module.exports = { requestPairing, getPairingStatus, startSession, listSessions, connectExistingSessions, removeSession, disconnectSession, reconnectSession }
+/**
+ * RC-1: graceful shutdown so Railway redeploys do not leave half-written
+ * creds.json files behind.
+ */
+async function shutdown(signal = 'SIGTERM') {
+  engineShuttingDown = true
+  console.log(`🛑 [Engine] ${signal} diterima. Menutup ${sessions.size} sesi...`)
+  for (const [number, session] of [...sessions.entries()]) {
+    session.removed = true
+    try { await session.saveCreds() } catch { }
+    await safeCloseSocket(session.conn, session)
+    console.log(`🛑 [Engine] Sesi ditutup: ${maskNumber(number)}`)
+  }
+  sessions.clear()
+  console.log('🛑 [Engine] Semua sesi ditutup dengan aman.')
+}
+
+if (require.main === module) {
+  process.on('SIGTERM', () => shutdown('SIGTERM').finally(() => process.exit(0)))
+  process.on('SIGINT', () => shutdown('SIGINT').finally(() => process.exit(0)))
+}
+
+module.exports = {
+  requestPairing,
+  getPairingStatus,
+  startSession,
+  listSessions,
+  connectExistingSessions,
+  removeSession,
+  disconnectSession,
+  reconnectSession,
+  shutdown
+}

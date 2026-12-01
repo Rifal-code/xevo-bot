@@ -44,6 +44,22 @@ const config = (() => {
   catch { return { prefix: '.', mode: 'public' } }
 })()
 
+// RC-4: cache immutable assets / menu text instead of re-reading and
+// re-joining them on every command.
+const MENU_IMAGE_PATH = path.join(__dirname, 'src', 'img', 'menu.jpeg')
+let menuImageCache
+function getMenuImageBuffer() {
+  if (menuImageCache === undefined) {
+    try {
+      menuImageCache = fs.existsSync(MENU_IMAGE_PATH) ? fs.readFileSync(MENU_IMAGE_PATH) : null
+    } catch {
+      menuImageCache = null
+    }
+  }
+  return menuImageCache
+}
+let allMenuTemplate = null
+
 function getNumber(jid = '') {
   return String(jid).split('@')[0].replace(/\D/g, '')
 }
@@ -434,11 +450,11 @@ module.exports = async (conn, m) => {
           '📌 Ketik *.allmenu* untuk melihat seluruh daftar perintah bot.'
         ].join('\n')
 
-        const menuImage = path.join(__dirname, 'src', 'img', 'menu.jpeg')
+        const menuImage = getMenuImageBuffer()
         try {
-          if (fs.existsSync(menuImage)) {
+          if (menuImage) {
             await conn.sendMessage(m.chat, {
-              image: fs.readFileSync(menuImage),
+              image: menuImage,
               caption: menuText
             }, { quoted: m })
           } else {
@@ -453,10 +469,11 @@ module.exports = async (conn, m) => {
 
       case 'allmenu': {
         const senderNum = String(m.sender || '').replace(/@.+/g, '');
+        if (allMenuTemplate) return reply(allMenuTemplate.replace('__SENDER__', () => senderNum))
         const menuSections = [
           '╭───「 *PECADO BOT MENU* 」',
           '│',
-          `│ 👤 *User:* +${senderNum}`,
+          `│ 👤 *User:* +__SENDER__`,
           `│ 🟢 *Engine:* Online (${config.mode === 'self' ? 'Self' : 'Public'})`,
           '│',
           '├─「 *DOWNLOADER* 」',
@@ -540,7 +557,8 @@ module.exports = async (conn, m) => {
           '_Pecado WhatsApp Engine • Multi-Session_'
         ];
 
-        return reply(menuSections.join('\n'));
+        if (!allMenuTemplate) allMenuTemplate = menuSections.join('\n')
+        return reply(allMenuTemplate.replace('__SENDER__', () => senderNum));
       }
 
       case 'dadu':
