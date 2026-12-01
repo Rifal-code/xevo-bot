@@ -50,7 +50,7 @@ process.on('unhandledRejection', (reason) => {
   console.error('⚠️ [Engine unhandledRejection]:', reason?.message || reason)
 })
 
-const { requestPairing, getPairingStatus, listSessions, removeSession, disconnectSession, reconnectSession, shutdown } = require('./index.js')
+const { requestPairing, getPairingStatus, listSessions, getRuntimeStats, removeSession, disconnectSession, reconnectSession, shutdown } = require('./index.js')
 const { maskNumber, maskText } = require('./lib/log-redact.js')
 const authGuard = require('./lib/auth-guard.js')
 
@@ -361,6 +361,7 @@ const server = http.createServer(async (req, res) => {
     }
     const sessions = listSessions()
     const connected = sessions.filter(s => s.connected).length
+    const runtime = getRuntimeStats()
     const totalMem = os.totalmem()
     const usedMem = totalMem - os.freemem()
     return send(res, 200, JSON.stringify({
@@ -368,6 +369,10 @@ const server = http.createServer(async (req, res) => {
       total: sessions.length,
       connected,
       pairing: Math.max(0, sessions.length - connected),
+      states: runtime.sessions.states,
+      reconnect: runtime.reconnect,
+      queue: runtime.queue,
+      eventLoopLagMs: runtime.eventLoopLagMs,
       load: Number((os.loadavg()[0] || 0).toFixed(2)),
       ramUsed: usedMem,
       ramTotal: totalMem,
@@ -376,17 +381,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && (url.pathname === '/healthz' || url.pathname === '/api/health')) {
-    // RC-5: public, secret-free liveness probe. No PII, no PII-adjacent data.
-    const sessions = listSessions()
+    // RC-5 + Tier 1: public, secret-free liveness probe. No PII, no numbers.
+    const runtime = getRuntimeStats()
     return send(res, 200, JSON.stringify({
       ok: true,
       status: 'healthy',
-      uptime: Math.floor(process.uptime()),
-      sessions: {
-        total: sessions.length,
-        connected: sessions.filter(s => s.connected).length,
-        registered: sessions.filter(s => s.registered).length
-      }
+      uptime: runtime.uptime,
+      sessions: runtime.sessions,
+      reconnect: runtime.reconnect,
+      queue: runtime.queue,
+      dedup: runtime.dedup,
+      alerts: runtime.alerts,
+      memory: runtime.memory,
+      eventLoopLagMs: runtime.eventLoopLagMs
     }))
   }
 

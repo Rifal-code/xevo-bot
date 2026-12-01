@@ -41,12 +41,20 @@ async function main() {
 
   await test('terminal status codes are not retried forever', () => {
     assert.strictEqual(policy.isTerminalStatus(403), true)
+    assert.strictEqual(policy.isTerminalStatus(411), true)
     assert.strictEqual(policy.isTerminalStatus(440), true)
-    assert.strictEqual(policy.isTerminalStatus(500), true)
+    // 500 is ambiguous (Baileys maps unknown stream errors to badSession) and
+    // must be retried automatically instead of being treated as terminal.
+    assert.strictEqual(policy.isTerminalStatus(500), false)
     assert.strictEqual(policy.isTerminalStatus(428), false)
     assert.strictEqual(policy.isTerminalStatus(408), false)
     assert.strictEqual(policy.isTerminalStatus(515), false)
     assert.strictEqual(policy.terminalStatusReason(403), 'forbidden')
+    assert.strictEqual(policy.terminalStatusReason(500), null)
+    assert.strictEqual(policy.classifyDisconnect(401), 'logged_out')
+    assert.strictEqual(policy.classifyDisconnect(403), 'terminal')
+    assert.strictEqual(policy.classifyDisconnect(515), 'restart')
+    assert.strictEqual(policy.classifyDisconnect(500), 'transient')
   })
 
   await test('exponential backoff grows, caps and supports fast path', () => {
@@ -329,8 +337,139 @@ async function main() {
     }
     process.exit(1)
   }
-}
+  console.log('\n=== Tier 1 auto-recovery helpers ===')
+  const scheduler = require('../lib/reconnect-scheduler.js')
+  const alerts = require('../lib/admin-alerts.js')
+  const dedup = require('../lib/message-dedup.js')
 
+  await test('planReconnect gives up after 30 minutes without a stable connection', () => {
+    const start = 1000
+    const later = start + 31 * 60 * 1000
+    const plan = policy.planReconnect({
+      now: later,
+      attempts: 8,
+      outageStartedAt: start,
+      fast: false,
+      giveUpMs: policy.GIVEUP_MS
+    })
+    assert.strictEqual(plan.giveUp, true)
+    assert.strictEqual(plan.delayMs, 0)
+    assert.strictEqual(plan.nextRetryAt, 0)
+  })
+
+  await test('planReconnect switches to the slow phase after the fast budget', () => {
+    const plan = policy.planReconnect({
+      now: 5000,
+      attempts: policy.FAST_ATTEMPTS,
+      outageStartedAt: 1000,
+      fast: false,
+      rng: () => 0.5
+    })
+    assert.strictEqual(plan.giveUp, false)
+    assert.strictEqual(plan.slow, true)
+    assert.ok(plan.delayMs >= policy.SLOW_RETRY_MS)
+    assert.ok(plan.delayMs <= policy.SLOW_RETRY_MS * 1.2)
+  })
+
+  await test('planReconnect uses fast path for restartRequired/pairing', () => {
+    const plan = policy.planReconnect({ now: 1000, attempts: 0, fast: true })
+    assert.strictEqual(plan.delayMs, policy.FAST_RECONNECT_MS)
+    assert.strictEqual(plan.phase, 'fast')
+    assert.strictEqual(plan.giveUp, false)
+  })
+
+  await test('reconnect scheduler enforces global concurrency', async () => {
+    const sched = scheduler.createReconnectScheduler({ maxConcurrent: 2 })
+    let active = 0
+    let maxActive = 0
+    const make = async (delay) => {
+      active++
+      maxActive = Math.max(maxActive, active)
+      await new Promise(r => setTimeout(r, delay))
+      active--
+    }
+    sched.enqueue('a', async () => { await make(30) })
+    sched.enqueue('b', async () => { await make(30) })
+    sched.enqueue('c', async () => { await make(30) })
+    sched.enqueue('d', async () => { await make(30) })
+    await new Promise(r => setTimeout(r, 120))
+    assert.strictEqual(maxActive, 2)
+    assert.strictEqual(sched.stats().started, 4)
+    assert.strictEqual(sched.stats().completed, 4)
+    sched.stop()
+  })
+
+  await test('reconnect scheduler deduplicates by key', () => {
+    const sched = scheduler.createReconnectScheduler({ maxConcurrent: 1 })
+    let runs = 0
+    const first = sched.enqueue('x', async () => { runs++ })
+    const second = sched.enqueue('x', async () => { runs++ })
+    assert.strictEqual(first, true)
+    assert.strictEqual(second, false)
+    sched.stop()
+  })
+
+  await test('alert manager aggregates and rate-limits per session', async () => {
+    const sent = []
+    const mgr = alerts.createAlertManager({ send: async (events) => { sent.push(events.length) }, cooldownMs: 1000, flushMs: 10, now: () => 1000 })
+    assert.strictEqual(mgr.alert({ type: 'session_needs_action', number: '6281', attempts: 8 }), true)
+    assert.strictEqual(mgr.alert({ type: 'session_needs_action', number: '6281', attempts: 8 }), false)
+    assert.strictEqual(mgr.alert({ type: 'session_needs_action', number: '6282', attempts: 8 }), true)
+    await mgr.flush()
+    assert.deepStrictEqual(sent, [2])
+    assert.strictEqual(mgr.stats().pending, 0)
+    mgr.stop()
+  })
+
+  await test('message dedup is bounded per session and globally', () => {
+    const store = dedup.createMessageDedup({ perSessionMax: 3, globalMax: 5, ttlMs: 100000 })
+    store.add('6281', 'a')
+    store.add('6281', 'b')
+    store.add('6281', 'c')
+    store.add('6281', 'd')
+    assert.strictEqual(store.has('6281', 'a'), false)
+    assert.strictEqual(store.has('6281', 'd'), true)
+    assert.ok(store.stats().entries <= 5)
+    store.sweep(Date.now() + 200000)
+    assert.strictEqual(store.stats().entries, 0)
+  })
+
+  await test('legacy bare ids are still honoured', () => {
+    const store = dedup.createMessageDedup({ perSessionMax: 10, globalMax: 10 })
+    store.addKey('legacy-id-1')
+    assert.strictEqual(store.has('6281', 'legacy-id-1'), true)
+    assert.strictEqual(store.has('6282', 'legacy-id-1'), true)
+  })
+
+  console.log('\n=== Static compatibility checks (Tier 1) ===')
+  await test('index.js wires auto-recovery, scheduler, alerts and metrics', () => {
+    const src = read('index.js')
+    assert.ok(src.includes('createReconnectScheduler'))
+    assert.ok(src.includes('createAlertManager'))
+    assert.ok(src.includes('createMessageDedup'))
+    assert.ok(src.includes('planReconnect'))
+    assert.ok(src.includes('classifyDisconnect'))
+    assert.ok(src.includes('getRuntimeStats'))
+    assert.ok(src.includes('safeStreamErrorInfo'))
+    assert.ok(src.includes('needs_action'))
+    assert.ok(src.includes('monitorEventLoopDelay'))
+  })
+  await test('server.js exposes runtime metrics on /healthz', () => {
+    const src = read('server.js')
+    assert.ok(src.includes('getRuntimeStats'))
+    assert.ok(src.includes('eventLoopLagMs'))
+    assert.ok(src.includes('reconnect:'))
+  })
+
+  console.log('\nResult: ' + passed + ' passed, ' + failed + ' failed')
+
+  if (failed > 0) {
+    for (const f of failures) {
+      console.error('\n--- ' + f.name + '\n' + (f.err?.stack || f.err))
+    }
+    process.exit(1)
+  }
+}
 main().catch(err => {
   console.error(err)
   process.exit(1)

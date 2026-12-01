@@ -14,8 +14,20 @@ const Browsers = baileys.Browsers || {
 const pino = require('pino')
 const { Boom } = require('@hapi/boom')
 const { smsg, makeWASocket: makeWASocketSimple } = require('./lib/msg.js')
+const { monitorEventLoopDelay } = require('perf_hooks')
 const { installConsoleGuards, maskNumber, maskText, flushSuppressedCounts } = require('./lib/log-redact.js')
-const { isTerminalStatus, terminalStatusReason, computeBackoffMs, STABLE_RESET_MS } = require('./lib/reconnect-policy.js')
+const {
+  terminalStatusReason,
+  classifyDisconnect,
+  planReconnect,
+  STABLE_RESET_MS,
+  FAST_ATTEMPTS,
+  SLOW_RETRY_MS,
+  GIVEUP_MS
+} = require('./lib/reconnect-policy.js')
+const { createReconnectScheduler } = require('./lib/reconnect-scheduler.js')
+const { createAlertManager } = require('./lib/admin-alerts.js')
+const { createMessageDedup } = require('./lib/message-dedup.js')
 const authState = require('./lib/auth-state.js')
 const { getDispatcher, isHeavyCommand, normalizeCommand } = require('./lib/task-queue.js')
 let handleMessage = require('./Xevo.js')
@@ -58,8 +70,14 @@ const messageStore = new Map() // Cache pesan untuk menangani retry/pre-key What
 const authLocks = authState.createAuthLocks() // serialized auth mutations (RC-2)
 let engineShuttingDown = false
 
-// Cache & persist ID pesan untuk mencegah replay / duplikasi saat restart atau redeploy
-const processedMsgIds = new Set()
+// Cache & persist ID pesan untuk mencegah replay / duplikasi saat restart atau redeploy.
+// RC-4 follow-up: bounded per session, not one global 3000-entry bucket.
+const processedMsgIds = createMessageDedup({
+  perSessionMax: Number(process.env.DEDUP_PER_SESSION_MAX || 1000),
+  globalMax: Number(process.env.DEDUP_GLOBAL_MAX || 20000),
+  ttlMs: Number(process.env.DEDUP_TTL_MS || 24 * 60 * 60 * 1000)
+})
+const DEDUP_PERSIST_MAX = Number(process.env.DEDUP_PERSIST_MAX || 5000)
 
 try {
   const fileToRead = fs.existsSync(PROCESSED_MSGS_FILE)
@@ -69,7 +87,7 @@ try {
   if (fileToRead) {
     const raw = JSON.parse(fs.readFileSync(fileToRead, 'utf8'))
     if (Array.isArray(raw)) {
-      for (const id of raw.slice(-3000)) processedMsgIds.add(id)
+      for (const key of raw.slice(-DEDUP_PERSIST_MAX)) processedMsgIds.addKey(key)
     }
   }
 } catch { }
@@ -80,11 +98,17 @@ function persistProcessedMsgIds() {
   saveProcessedMsgTimeout = setTimeout(async () => {
     saveProcessedMsgTimeout = null
     try {
-      const arr = Array.from(processedMsgIds).slice(-2000)
+      const arr = processedMsgIds.snapshot().slice(-DEDUP_PERSIST_MAX)
       await fs.promises.writeFile(PROCESSED_MSGS_FILE, JSON.stringify(arr), 'utf8')
     } catch { }
   }, 5000)
 }
+
+const dedupSweepTimer = setInterval(() => {
+  const removed = processedMsgIds.sweep()
+  if (removed > 0) console.log(`🧹 [Dedup] ${removed} ID pesan lama dibuang (TTL).`)
+}, 10 * 60 * 1000)
+if (typeof dedupSweepTimer.unref === 'function') dedupSweepTimer.unref()
 
 function storeMessage(keyId, message) {
   if (!keyId || !message) return
@@ -96,19 +120,12 @@ function storeMessage(keyId, message) {
 }
 
 function isMessageProcessed(number, id) {
-  if (!id) return false
-  // New entries are scoped per bot number; legacy bare IDs are still honoured
-  // temporarily so a rolling deploy does not replay old messages.
-  return processedMsgIds.has(`${number}:${id}`) || processedMsgIds.has(id)
+  return processedMsgIds.has(number, id)
 }
 
 function markMessageProcessed(number, id) {
   if (!id) return
-  if (processedMsgIds.size > 3000) {
-    const firstKey = processedMsgIds.values().next().value
-    processedMsgIds.delete(firstKey)
-  }
-  processedMsgIds.add(`${number}:${id}`)
+  processedMsgIds.add(number, id)
   persistProcessedMsgIds()
 }
 
@@ -117,10 +134,25 @@ const PAIRING_CODE_TIMEOUT_MS = Number(process.env.PAIRING_CODE_TIMEOUT_MS || 18
 const PAIRING_SOCKET_READY_MS = Number(process.env.PAIRING_SOCKET_READY_MS || 6000)
 const PAIRING_SOCKET_RETRY_DELAY_MS = Number(process.env.PAIRING_SOCKET_RETRY_DELAY_MS || 2000)
 const MAX_PAIRING_SOCKET_ATTEMPTS = 2
-const MAX_RECONNECT_ATTEMPTS = Number(process.env.MAX_RECONNECT_ATTEMPTS || 5)
+// Auto-recovery budget. Fast attempts use exponential backoff, then we retry
+// every 5 minutes, and after 30 minutes we stop and alert an operator.
+const RECONNECT_FAST_ATTEMPTS = Math.max(1, Number(process.env.RECONNECT_FAST_ATTEMPTS || process.env.MAX_RECONNECT_ATTEMPTS || FAST_ATTEMPTS))
+const RECONNECT_SLOW_INTERVAL_MS = Math.max(1000, Number(process.env.RECONNECT_SLOW_INTERVAL_MS || SLOW_RETRY_MS))
+const RECONNECT_GIVEUP_MS = Math.max(1000, Number(process.env.RECONNECT_GIVEUP_MS || GIVEUP_MS))
 // Reasons that are allowed to quarantine credentials marked registered=true.
 const AUTH_REMOVE_REASONS = new Set(['user_delete', 'logged_out_from_device'])
 const dispatcher = getDispatcher()
+// Global cap so a deploy/outage cannot start 100 handshakes at once.
+const reconnectScheduler = createReconnectScheduler({
+  maxConcurrent: Number(process.env.RECONNECT_MAX_CONCURRENT || 3)
+})
+const alertManager = createAlertManager()
+const loopDelayMonitor = monitorEventLoopDelay({ resolution: 20 })
+try { loopDelayMonitor.enable() } catch { }
+const loopDelayResetTimer = setInterval(() => {
+  try { loopDelayMonitor.reset() } catch { }
+}, 60000)
+if (typeof loopDelayResetTimer.unref === 'function') loopDelayResetTimer.unref()
 
 // Cache versi WhatsApp Web di memori (TTL 6 jam) agar tidak fetch berulang kali saat startup/pairing
 const FALLBACK_WA_VERSION = [2, 3000, 1056449320]
@@ -363,12 +395,29 @@ function getPairingStatus(phoneNumber) {
   return { status: 'idle', message: 'Tidak ada sesi pairing aktif' }
 }
 
+function sessionState(item) {
+  if (!item) return 'offline'
+  if (item.connected) return 'connected'
+  if (item.needsAction) return 'needs_action'
+  if (item.slowRetry) return 'degraded'
+  if (item.reconnecting) return 'reconnecting'
+  return 'offline'
+}
+
 function sessionInfo(number) {
   const item = sessions.get(number)
   return {
     number,
     connected: !!item?.connected,
-    registered: !!item?.state?.creds?.registered
+    registered: !!item?.state?.creds?.registered,
+    state: sessionState(item),
+    attempt: Number(item?.reconnectAttempts) || 0,
+    nextRetryAt: Number(item?.nextRetryAt) || 0,
+    outageStartedAt: Number(item?.outageStartedAt) || 0,
+    lastCloseCode: Number(item?.lastCloseCode) || 0,
+    lastCloseAt: Number(item?.lastCloseAt) || 0,
+    lastCloseReason: item?.lastCloseReason || '',
+    needsAction: !!item?.needsAction
   }
 }
 
@@ -379,6 +428,43 @@ function listSessions() {
     .filter(([, item]) => item?.state?.creds?.registered || item?.connected)
     .map(([number]) => sessionInfo(number))
     .sort((a, b) => a.number.localeCompare(b.number))
+}
+
+/**
+ * Aggregate runtime metrics for /healthz and the admin dashboard. No phone
+ * numbers or message contents are included.
+ */
+function getRuntimeStats() {
+  const items = listSessions()
+  const states = { connected: 0, reconnecting: 0, degraded: 0, needs_action: 0, offline: 0 }
+  for (const item of items) states[item.state] = (states[item.state] || 0) + 1
+
+  const memory = process.memoryUsage()
+  const meanLag = Number(loopDelayMonitor.mean)
+  const maxLag = Number(loopDelayMonitor.max)
+
+  return {
+    ok: true,
+    uptime: Math.floor(process.uptime()),
+    sessions: {
+      total: items.length,
+      connected: items.filter(item => item.connected).length,
+      registered: items.filter(item => item.registered).length,
+      states
+    },
+    reconnect: reconnectScheduler.stats(),
+    queue: dispatcher.stats(),
+    dedup: processedMsgIds.stats(),
+    alerts: alertManager.stats(),
+    memory: {
+      rssMb: Math.round(memory.rss / 1048576),
+      heapUsedMb: Math.round(memory.heapUsed / 1048576)
+    },
+    eventLoopLagMs: {
+      mean: Number.isFinite(meanLag) ? Number((meanLag / 1e6).toFixed(1)) : 0,
+      max: Number.isFinite(maxLag) ? Number((maxLag / 1e6).toFixed(1)) : 0
+    }
+  }
 }
 
 function clearSessionTimers(session) {
@@ -431,6 +517,7 @@ async function disconnectSession(number) {
   sessions.delete(number)
   pairingLocks.delete(number)
   sessionStarts.delete(number)
+  reconnectScheduler.cancel(number)
   console.log(`🔌 Sesi diputus sementara (kredensial auth dipertahankan): ${maskNumber(number)}`)
 }
 
@@ -455,8 +542,9 @@ async function reconnectSession(number) {
     sessions.delete(number)
   }
   sessionStarts.delete(number)
+  reconnectScheduler.cancel(number)
 
-  return await startSession(number)
+  return await startSession(number, { reconnectAttempts: 0, outageStartedAt: 0, slowRetry: false })
 }
 
 async function removeSession(number, reason = 'unknown') {
@@ -485,6 +573,7 @@ async function removeSession(number, reason = 'unknown') {
   sessions.delete(number)
   pairingLocks.delete(number)
   sessionStarts.delete(number)
+  reconnectScheduler.cancel(number)
 
   // RC-2: automatic paths must never destroy registered credentials.
   // Only explicit user delete / device logout may quarantine a registered folder.
@@ -532,6 +621,14 @@ async function _startSession(number, options = {}) {
     stableTimer: null,
     reconnecting: false,
     reconnectAttempts: options.reconnectAttempts || 0,
+    // Auto-recovery state (Tier 1)
+    outageStartedAt: options.outageStartedAt || 0,
+    slowRetry: options.slowRetry === true,
+    needsAction: options.needsAction === true,
+    nextRetryAt: 0,
+    lastCloseCode: 0,
+    lastCloseAt: 0,
+    lastCloseReason: '',
     removed: false,
     pairedAt: options.pairedAt || 0,
     // Pending hanya untuk sesi baru yang sedang menunggu user memasukkan code.
@@ -759,6 +856,8 @@ async function _startSession(number, options = {}) {
 
     if (connection === 'open') {
       session.connected = true
+      session.needsAction = false
+      session.nextRetryAt = 0
       setPairingStatus(number, 'connected', 'WhatsApp berhasil terhubung!')
       const wasConnectedBefore = session.connectedAt > 0
       session.connectedAt = Math.floor(Date.now() / 1000)
@@ -772,6 +871,7 @@ async function _startSession(number, options = {}) {
       session.reconnectTimeout = null
       session.pairingTimeout = null
       session.pairingDeadline = 0
+      reconnectScheduler.cancel(number)
 
       // RC-1: reset counter only after the socket has been stable for a while.
       // A flapping socket therefore keeps its attempt counter and backs off.
@@ -781,6 +881,9 @@ async function _startSession(number, options = {}) {
             console.log(`🧷 [Connection] Stabil ${STABLE_RESET_MS / 1000}s, reset reconnect counter (${maskNumber(number)} sock=${session.socketId}).`)
           }
           session.reconnectAttempts = 0
+          session.outageStartedAt = 0
+          session.slowRetry = false
+          session.needsAction = false
         }
       }, STABLE_RESET_MS)
       if (typeof session.stableTimer.unref === 'function') session.stableTimer.unref()
@@ -809,10 +912,16 @@ async function _startSession(number, options = {}) {
       const restartRequired = statusCode === DisconnectReason.restartRequired
       const registered = !!session.state?.creds?.registered
       const uptimeSeconds = session.connectedAt ? Math.max(0, Math.floor(Date.now() / 1000) - session.connectedAt) : 0
+      const streamInfo = safeStreamErrorInfo(lastDisconnect?.error)
+
+      // Persist the last close for operator visibility (listSessions/healthz).
+      session.lastCloseCode = Number(statusCode) || 0
+      session.lastCloseAt = Date.now()
+      session.lastCloseReason = closeReason
 
       // RC-1: always record why the socket went away. Without this line the
       // reconnect cycle was invisible in production logs.
-      console.log(`🔌 [Connection] close ${maskNumber(number)} sock=${session.socketId} code=${statusCode || 'unknown'} registered=${registered} wasConnected=${uptimeSeconds}s reason="${closeReason}"`)
+      console.log(`🔌 [Connection] close ${maskNumber(number)} sock=${session.socketId} code=${statusCode || 'unknown'} registered=${registered} wasConnected=${uptimeSeconds}s reason="${closeReason}"${streamInfo ? ` ${streamInfo}` : ''}`)
 
       // User sengaja menekan PUTUS di dashboard: jangan reconnect otomatis dan JANGAN hapus auth
       if (session.manualDisconnect) {
@@ -866,86 +975,27 @@ async function _startSession(number, options = {}) {
         return
       }
 
-      // 3. RC-1: terminal disconnect reasons must not loop forever.
+      // 3. Terminal disconnect reasons must not loop forever. 403/411/440 are
+      // genuinely unrecoverable. 500 is NOT terminal: Baileys maps unknown
+      // stream errors (e.g. <ack/>) to badSession (500), so it is retried.
       // Auth is preserved so an operator can inspect/re-pair deliberately.
-      if (registered && !loggedOut && !session.pendingPairing && isTerminalStatus(statusCode)) {
-        const reason = terminalStatusReason(statusCode)
-        session.reconnecting = false
-        setPairingStatus(number, 'failed', `Koneksi dihentikan (${reason}). Kredensial auth dipertahankan.`, reason)
-        console.log(`⛔ [Connection] Reconnect otomatis dihentikan untuk ${maskNumber(number)}: ${reason} (code=${statusCode}). Auth TIDAK dihapus.`)
+      if (registered && !loggedOut && !session.pendingPairing && classifyDisconnect(statusCode) === 'terminal') {
+        markNeedsAction(number, session, {
+          code: statusCode,
+          reason: terminalStatusReason(statusCode) || 'terminal',
+          outageMs: session.outageStartedAt ? Date.now() - session.outageStartedAt : 0
+        })
         return
       }
 
-      // Sesi yang sudah terdaftar ATAU sedang pending pairing: coba reconnect
+      // Sesi yang sudah terdaftar ATAU sedang pending pairing: coba reconnect.
       if (session.reconnecting) return
-      session.reconnecting = true
-      session.reconnectAttempts += 1
 
-      if (session.reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
-        console.log(`⏸️ Reconnect otomatis dijeda untuk ${maskNumber(number)} setelah ${MAX_RECONNECT_ATTEMPTS} percobaan. Kredensial auth tetap disimpan.`)
-        session.reconnecting = false
-        setPairingStatus(number, 'failed', 'Koneksi tidak stabil. Kredensial auth dipertahankan untuk reconnect manual.', 'max_reconnect_attempts')
-        return
-      }
-
-      // Reconnect sangat cepat (500ms) jika restartRequired (515), saat pendingPairing, atau baru saja handshake paired,
-      // agar tidak kehilangan window pertukaran kunci dari WhatsApp HP.
+      // Reconnect sangat cepat (500ms) jika restartRequired (515), saat pendingPairing,
+      // atau baru saja handshake paired, agar tidak kehilangan window pertukaran kunci.
       const isFreshPair = session.pairedAt && (Date.now() - session.pairedAt < 30000)
       const fastReconnect = !!(restartRequired || session.pendingPairing || isFreshPair)
-      const reconnectDelay = computeBackoffMs(session.reconnectAttempts, { fast: fastReconnect })
-
-      console.log(`🔁 [Connection] Reconnect ${maskNumber(number)} dalam ${reconnectDelay}ms (attempt=${session.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}${fastReconnect ? ', fast' : ''}).`)
-
-      if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout)
-      session.reconnectTimeout = setTimeout(async () => {
-        if (session.removed || session.manualDisconnect) return
-        const keepPendingPairing = session.pendingPairing && !session.pairedAt
-        const preservedDeadline = keepPendingPairing ? (session.pairingDeadline || 0) : 0
-        const nextAttempt = session.reconnectAttempts
-        session.pairingTimeout = null
-        session.pairingDeadline = 0
-
-        // Tutup soket lama dengan benar (listener + timer ikut dibersihkan).
-        session.removed = true
-        await safeCloseSocket(session.conn, session)
-        sessions.delete(number)
-
-        try {
-          const newSession = await startSession(number, {
-            pendingPairing: keepPendingPairing,
-            pairedAt: session.pairedAt,
-            reconnectAttempts: nextAttempt
-          })
-          // Re-arm the pairing deadline on the fresh session instead of moving
-          // an already-cleared timer handle (which would silently die).
-          if (keepPendingPairing && preservedDeadline > Date.now() && !newSession.pairedAt && !newSession.connected) {
-            const remaining = preservedDeadline - Date.now()
-            newSession.pairingDeadline = preservedDeadline
-            newSession.pairingTimeout = setTimeout(() => {
-              const current = sessions.get(number)
-              if (current && !current.connected && !current.state?.creds?.registered) {
-                removeSession(number, 'pairing_timeout').catch(() => {})
-              }
-            }, remaining)
-            if (typeof newSession.pairingTimeout.unref === 'function') newSession.pairingTimeout.unref()
-          }
-        } catch (err) {
-          console.error(`❌ Gagal reconnect sesi ${maskNumber(number)}:`, maskText(err?.message || err))
-          if (nextAttempt < MAX_RECONNECT_ATTEMPTS) {
-            const delay = computeBackoffMs(nextAttempt + 1)
-            console.log(`🔁 [Connection] Retry start ulang ${maskNumber(number)} dalam ${delay}ms (attempt=${nextAttempt + 1}/${MAX_RECONNECT_ATTEMPTS}).`)
-            const retryTimer = setTimeout(() => {
-              if (sessions.has(number)) return
-              startSession(number, {
-                pendingPairing: keepPendingPairing,
-                pairedAt: session.pairedAt,
-                reconnectAttempts: nextAttempt + 1
-              }).catch(e => console.error(`❌ Retry reconnect gagal ${maskNumber(number)}:`, maskText(e?.message || e)))
-            }, delay)
-            if (typeof retryTimer.unref === 'function') retryTimer.unref()
-          }
-        }
-      }, reconnectDelay)
+      scheduleReconnect(number, session, { fast: fastReconnect })
     }
   })
 
@@ -966,6 +1016,166 @@ async function startSession(number, options = {}) {
   })
   sessionStarts.set(number, job)
   return job
+}
+
+/**
+ * Summarise a Baileys stream-error node without dumping payloads.
+ * Example output: raw=tag:stream:error code:- child:ack
+ */
+function safeStreamErrorInfo(error) {
+  try {
+    const data = error?.data
+    if (!data || typeof data !== 'object') return ''
+    const clean = (value, max = 40) => String(value || '').replace(/[^\w:-]/g, '').slice(0, max)
+    const tag = clean(data.tag)
+    const code = clean(data.attrs?.code)
+    const children = Array.isArray(data.content)
+      ? data.content.map(child => clean(child?.tag)).filter(Boolean).slice(0, 4)
+      : []
+    if (!tag && !code && children.length === 0) return ''
+    return `raw=tag:${tag || '-'} code:${code || '-'} child:${children.join('|') || '-'}`
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Stop automatic recovery and ask an operator to act. Credentials are kept.
+ */
+function markNeedsAction(number, session, { code, reason, outageMs } = {}) {
+  if (!session) return
+  session.reconnecting = false
+  session.slowRetry = false
+  session.needsAction = true
+  session.nextRetryAt = 0
+  session.lastCloseCode = Number(code) || session.lastCloseCode || 0
+  session.lastCloseAt = Date.now()
+  session.lastCloseReason = maskText(reason || 'needs_action').replace(/[\r\n]+/g, ' ').slice(0, 200)
+
+  const humanReason = reason || 'needs_action'
+  setPairingStatus(number, 'failed', `Koneksi dihentikan (${humanReason}). Kredensial auth dipertahankan.`, humanReason)
+  console.log(`⛔ [Connection] Auto-reconnect dihentikan untuk ${maskNumber(number)}: ${humanReason} (code=${code || 'unknown'}, outage=${Math.round((outageMs || 0) / 60000)}m). Auth TIDAK dihapus.`)
+
+  try {
+    alertManager.alert({
+      type: 'session_needs_action',
+      number,
+      code: Number(code) || 0,
+      reason: humanReason,
+      attempts: session.reconnectAttempts,
+      outageMs: outageMs || 0
+    })
+  } catch { }
+}
+
+/**
+ * Plan and enqueue the next reconnect for a session.
+ *
+ * Fast phase: exponential backoff (1s..30s) for the first N attempts.
+ * Slow phase: every 5 minutes, so a long WhatsApp/Railway outage self-heals.
+ * Give up after 30 minutes without a stable connection and alert an operator.
+ */
+function scheduleReconnect(number, session, options = {}) {
+  if (!session || session.removed || session.manualDisconnect) return
+
+  const now = Date.now()
+  if (!session.outageStartedAt) session.outageStartedAt = now
+
+  const plan = planReconnect({
+    now,
+    attempts: session.reconnectAttempts,
+    outageStartedAt: session.outageStartedAt,
+    fast: options.fast === true,
+    fastAttempts: RECONNECT_FAST_ATTEMPTS,
+    slowRetryMs: RECONNECT_SLOW_INTERVAL_MS,
+    giveUpMs: RECONNECT_GIVEUP_MS
+  })
+
+  session.reconnectAttempts = plan.attempts
+  session.slowRetry = plan.slow
+  session.nextRetryAt = plan.nextRetryAt
+
+  if (plan.giveUp) {
+    markNeedsAction(number, session, {
+      code: session.lastCloseCode,
+      reason: 'auto_reconnect_timeout',
+      outageMs: plan.outageMs
+    })
+    return
+  }
+
+  session.reconnecting = true
+  console.log(`🔁 [Connection] Reconnect ${maskNumber(number)} dalam ${plan.delayMs}ms (attempt=${plan.attempts}, phase=${plan.phase}${plan.slow ? ', slow' : ''}).`)
+
+  if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout)
+  session.reconnectTimeout = setTimeout(() => {
+    session.reconnectTimeout = null
+    if (!session || session.removed || session.manualDisconnect) return
+    const accepted = reconnectScheduler.enqueue(number, () => runReconnect(number, session, options))
+    if (!accepted) {
+      console.log(`ℹ️ [Connection] Reconnect ${maskNumber(number)} sudah dalam antrean; permintaan ganda diabaikan.`)
+    }
+  }, plan.delayMs)
+  if (typeof session.reconnectTimeout.unref === 'function') session.reconnectTimeout.unref()
+}
+
+/**
+ * Replace a dead socket with a fresh one. Runs under the global scheduler so a
+ * deploy cannot start every handshake at the same time.
+ */
+async function runReconnect(number, session, options = {}) {
+  if (!session || session.removed || session.manualDisconnect) return
+
+  const current = sessions.get(number)
+  if (current && current !== session && current.connected) return
+
+  const keepPendingPairing = session.pendingPairing && !session.pairedAt
+  const preservedDeadline = keepPendingPairing ? (session.pairingDeadline || 0) : 0
+  const nextAttempt = session.reconnectAttempts
+  const outageStartedAt = session.outageStartedAt
+  const slowRetry = session.slowRetry
+  session.pairingTimeout = null
+  session.pairingDeadline = 0
+
+  // Close the old socket properly (listeners + timers are cleaned up).
+  session.removed = true
+  await safeCloseSocket(session.conn, session)
+  if (sessions.get(number) === session) sessions.delete(number)
+
+  try {
+    const newSession = await startSession(number, {
+      pendingPairing: keepPendingPairing,
+      pairedAt: session.pairedAt,
+      reconnectAttempts: nextAttempt,
+      outageStartedAt,
+      slowRetry
+    })
+
+    newSession.lastCloseCode = session.lastCloseCode
+    newSession.lastCloseAt = session.lastCloseAt
+    newSession.lastCloseReason = session.lastCloseReason
+
+    // Re-arm the pairing deadline on the fresh session instead of moving
+    // an already-cleared timer handle (which would silently die).
+    if (keepPendingPairing && preservedDeadline > Date.now() && !newSession.pairedAt && !newSession.connected) {
+      const remaining = preservedDeadline - Date.now()
+      newSession.pairingDeadline = preservedDeadline
+      newSession.pairingTimeout = setTimeout(() => {
+        const active = sessions.get(number)
+        if (active && !active.connected && !active.state?.creds?.registered) {
+          removeSession(number, 'pairing_timeout').catch(() => {})
+        }
+      }, remaining)
+      if (typeof newSession.pairingTimeout.unref === 'function') newSession.pairingTimeout.unref()
+    }
+  } catch (err) {
+    console.error(`❌ Gagal reconnect sesi ${maskNumber(number)}:`, maskText(err?.message || err))
+    // Keep the session visible (and retry later) instead of silently dropping it.
+    session.removed = false
+    session.conn = null
+    sessions.set(number, session)
+    scheduleReconnect(number, session, options)
+  }
 }
 
 function pairingError(code, message, statusCode = 400) {
@@ -1047,6 +1257,7 @@ async function requestPairing(phoneNumber) {
         sessions.delete(number)
       }
       sessionStarts.delete(number)
+      reconnectScheduler.cancel(number)
 
       if (authExists) {
         const quarantined = await authLocks.withLock(number, () =>
@@ -1203,13 +1414,18 @@ connectExistingSessions().catch(err => console.error('❌ Startup error:', maskT
 async function shutdown(signal = 'SIGTERM') {
   engineShuttingDown = true
   console.log(`🛑 [Engine] ${signal} diterima. Menutup ${sessions.size} sesi...`)
+  reconnectScheduler.stop()
   for (const [number, session] of [...sessions.entries()]) {
     session.removed = true
     try { await session.saveCreds() } catch { }
     await safeCloseSocket(session.conn, session)
-    console.log(`🛑 [Engine] Sesi ditutup: ${maskNumber(number)}`)
+    console.log(`🔌 [Engine] Sesi ditutup: ${maskNumber(number)}`)
   }
   sessions.clear()
+  try { await alertManager.flush() } catch { }
+  alertManager.stop()
+  if (dedupSweepTimer) clearInterval(dedupSweepTimer)
+  if (loopDelayResetTimer) clearInterval(loopDelayResetTimer)
   console.log('🛑 [Engine] Semua sesi ditutup dengan aman.')
 }
 
@@ -1223,6 +1439,7 @@ module.exports = {
   getPairingStatus,
   startSession,
   listSessions,
+  getRuntimeStats,
   connectExistingSessions,
   removeSession,
   disconnectSession,
