@@ -150,7 +150,13 @@ const alertManager = createAlertManager()
 const loopDelayMonitor = monitorEventLoopDelay({ resolution: 20 })
 try { loopDelayMonitor.enable() } catch { }
 const loopDelayResetTimer = setInterval(() => {
-  try { loopDelayMonitor.reset() } catch { }
+  try {
+    const maxLagMs = Math.round(Number(loopDelayMonitor.max) / 1e6)
+    if (Number.isFinite(maxLagMs) && maxLagMs >= 10000) {
+      console.warn(`🐢 [EventLoop] Lag maksimum ${maxLagMs}ms dalam 60s terakhir. Timer/keepalive WhatsApp bisa terlewat.`)
+    }
+    loopDelayMonitor.reset()
+  } catch { }
 }, 60000)
 if (typeof loopDelayResetTimer.unref === 'function') loopDelayResetTimer.unref()
 
@@ -649,11 +655,24 @@ async function _startSession(number, options = {}) {
     auth: state,
     markOnlineOnConnect: false,
     syncFullHistory: false,
+    // A command bot never consumes chat history, but Baileys otherwise treats
+    // every reconnect as an "initial sync": it buffers realtime events for up
+    // to 20s, downloads + inflates the history blob, and force-resyncs ALL
+    // app-state collections. On 2026-12-02 that turned each reconnect into a
+    // multi-minute CPU block (33k+ suppressed decrypt lines per cycle) which
+    // starved the event loop, missed keepalives, and mass-disconnected every
+    // session every ~6 minutes. Returning false keeps syncState Online and
+    // skips history download, app-state resync and the event buffer.
+    shouldSyncHistoryMessage: () => false,
     generateHighQualityLinkPreview: true,
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 60000,
     keepAliveIntervalMs: 45000, // 45 detik: toleran terhadap jeda paket WhatsApp server saat pairing
     retryRequestDelayMs: 350,
+    // Default is 5. A message that cannot be decrypted at all does not become
+    // decryptable by asking for it five more times, but each retry costs CPU
+    // and can feed a self-sustaining decrypt storm. Allow one retry only.
+    maxMsgRetryCount: 2,
     getMessage: async (key) => {
       const msg = messageStore.get(key.id)
       return msg || undefined
@@ -727,7 +746,15 @@ async function _startSession(number, options = {}) {
       // Abaikan sync riwayat pesan lama / app state sync (hanya terima 'notify' realtime)
       if (chatUpdate.type !== 'notify') return
 
+      let batchProcessed = 0
       for (const m of chatUpdate.messages || []) {
+        // Yield to the macrotask queue regularly: a large batch (offline
+        // backlog / retry storm) would otherwise run as one long microtask
+        // chain and starve keepalive + HTTP timers.
+        if (++batchProcessed % 20 === 0) {
+          await new Promise(resolve => setImmediate(resolve))
+        }
+
         if (!m?.message || m.key?.remoteJid === 'status@broadcast') continue
 
         const msgId = m.key?.id

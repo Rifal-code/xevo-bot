@@ -240,6 +240,22 @@ async function main() {
     assert.ok((counts.signal_key_material || 0) >= 1)
   })
 
+  await test('decrypt storm is classified per pattern', () => {
+    assert.strictEqual(redact.classifyDecryptLine('Bad MAC'), 'decrypt_bad_mac')
+    assert.strictEqual(redact.classifyDecryptLine('Failed to decrypt message with any known session...'), 'decrypt_no_session')
+    assert.strictEqual(redact.classifyDecryptLine('Decrypted message with closed session.'), 'decrypt_closed_session')
+    assert.strictEqual(redact.classifyDecryptLine('hello world'), null)
+  })
+
+  await test('closed-session warnings are suppressed and counted', () => {
+    redact.installConsoleGuards()
+    redact.flushSuppressedCounts()
+    console.warn('Decrypted message with closed session.')
+    const counts = redact.flushSuppressedCounts()
+    assert.strictEqual(counts.decrypt_error, 1)
+    assert.strictEqual(counts.decrypt_closed_session, 1)
+  })
+
   const authGuard = require('../lib/auth-guard.js')
 
   await test('secret/user/guest scopes follow least privilege', () => {
@@ -453,6 +469,12 @@ async function main() {
     assert.ok(src.includes('safeStreamErrorInfo'))
     assert.ok(src.includes('needs_action'))
     assert.ok(src.includes('monitorEventLoopDelay'))
+  })
+  await test('index.js disables history sync and yields during big batches', () => {
+    const src = read('index.js')
+    assert.ok(src.includes('shouldSyncHistoryMessage: () => false'), 'history sync must be disabled')
+    assert.ok(src.includes('batchProcessed'), 'upsert loop must yield to the event loop')
+    assert.ok(src.includes('EventLoop] Lag maksimum'), 'event loop stall must be logged')
   })
   await test('server.js exposes runtime metrics on /healthz', () => {
     const src = read('server.js')
