@@ -476,6 +476,28 @@ async function main() {
     assert.ok(src.includes('batchProcessed'), 'upsert loop must yield to the event loop')
     assert.ok(src.includes('EventLoop] Lag maksimum'), 'event loop stall must be logged')
   })
+  await test('patch-baileys bounds the decrypt storm in libsignal', () => {
+    const src = read('scripts/patch-baileys.js')
+    assert.ok(src.includes('cheap-bad-mac'), 'Bad MAC must not capture stacks')
+    assert.ok(src.includes('MAX_SESSION_CANDIDATES = 8'), 'candidate sessions must be capped')
+    assert.ok(src.includes('CLOSED_SESSIONS_MAX = 10'), 'archived sessions must stay bounded')
+  })
+  await test('applied libsignal patches are active and cheap', () => {
+    const cryptoPath = path.join(ROOT, 'node_modules', 'libsignal', 'src', 'crypto.js')
+    const cipherPath = path.join(ROOT, 'node_modules', 'libsignal', 'src', 'session_cipher.js')
+    const recordPath = path.join(ROOT, 'node_modules', 'libsignal', 'src', 'session_record.js')
+    if (!fs.existsSync(cryptoPath)) return // dependencies not installed
+    assert.ok(fs.readFileSync(cipherPath, 'utf8').includes('MAX_SESSION_CANDIDATES = 8'))
+    assert.ok(fs.readFileSync(recordPath, 'utf8').includes('CLOSED_SESSIONS_MAX = 10'))
+    const crypto = require(cryptoPath)
+    let err
+    try {
+      crypto.verifyMAC(Buffer.alloc(8), Buffer.alloc(32), Buffer.alloc(8), 8)
+    } catch (e) { err = e }
+    assert.ok(err, 'verifyMAC must throw on a bad MAC')
+    assert.strictEqual(err.message, 'Bad MAC')
+    assert.ok(String(err.stack).length < 40, 'Bad MAC must not materialize a stack')
+  })
   await test('server.js exposes runtime metrics on /healthz', () => {
     const src = read('server.js')
     assert.ok(src.includes('getRuntimeStats'))
