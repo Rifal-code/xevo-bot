@@ -143,6 +143,34 @@ async function main() {
     await fs.promises.rm(root, { recursive: true, force: true })
   })
 
+  await test('quarantine cleanup caps entry count (oldest first)', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rc2-trash-cap-'))
+    const trash = path.join(root, '.trash')
+    const now = Date.now()
+    for (let i = 0; i < 6; i++) {
+      const dir = path.join(trash, `s${i}`)
+      await fs.promises.mkdir(dir, { recursive: true })
+      const t = new Date(now - (6 - i) * 60 * 60 * 1000)
+      await fs.promises.utimes(dir, t, t)
+    }
+    const removed = await authState.cleanupQuarantine(root, { maxAgeMs: 7 * 24 * 60 * 60 * 1000, maxEntries: 2, now })
+    assert.strictEqual(removed, 4)
+    const left = (await fs.promises.readdir(trash)).sort()
+    assert.deepStrictEqual(left, ['s4', 's5'])
+    await fs.promises.rm(root, { recursive: true, force: true })
+  })
+
+  await test('auth trash retention is bounded and retries pairing on ENOSPC', () => {
+    const src = read('index.js')
+    assert.ok(src.includes('AUTH_TRASH_MAX_AGE_MS'))
+    assert.ok(src.includes('AUTH_TRASH_MAX_ENTRIES'))
+    assert.ok(src.includes('AUTH_TRASH_SWEEP_MS'))
+    assert.ok(src.includes('pruneAuthTrash'))
+    assert.ok(src.includes('withAuthSpaceRetry'))
+    assert.ok(src.includes("err?.code !== 'ENOSPC'"))
+    assert.ok(/const \{ state, saveCreds \} = await withAuthSpaceRetry\(/.test(src))
+  })
+
   console.log('\n=== RC-3 pairing/queue helpers ===')
   const queue = require('../lib/task-queue.js')
   const { createDispatcher, isHeavyCommand } = queue

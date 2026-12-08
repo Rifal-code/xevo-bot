@@ -61,6 +61,44 @@ const PROCESSED_MSGS_FILE = path.join(AUTH_ROOT, 'processed_msgs.json')
 if (!fs.existsSync(AUTH_ROOT)) fs.mkdirSync(AUTH_ROOT, { recursive: true })
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true })
 
+// Auth trash retention. Railway volumes are inode-limited, and every failed
+// pairing or deleted session leaves a folder with hundreds of tiny key files
+// in .trash. Keep a short window plus a hard entry cap so the volume cannot
+// fill up and block new pairings with ENOSPC.
+const AUTH_TRASH_MAX_AGE_MS = Number(process.env.AUTH_TRASH_MAX_AGE_MS) || 48 * 60 * 60 * 1000
+const AUTH_TRASH_MAX_ENTRIES = Number(process.env.AUTH_TRASH_MAX_ENTRIES) || 20
+const AUTH_TRASH_SWEEP_MS = Number(process.env.AUTH_TRASH_SWEEP_MS) || 6 * 60 * 60 * 1000
+
+async function pruneAuthTrash(options = {}) {
+  try {
+    return await authState.cleanupQuarantine(AUTH_ROOT, {
+      maxAgeMs: options.maxAgeMs ?? AUTH_TRASH_MAX_AGE_MS,
+      maxEntries: options.maxEntries ?? AUTH_TRASH_MAX_ENTRIES
+    })
+  } catch {
+    return 0
+  }
+}
+
+const authTrashSweepTimer = setInterval(async () => {
+  const removed = await pruneAuthTrash()
+  if (removed > 0) console.log(`🧹 [Auth] ${removed} folder karantina lama dibersihkan.`)
+}, AUTH_TRASH_SWEEP_MS)
+if (typeof authTrashSweepTimer.unref === 'function') authTrashSweepTimer.unref()
+
+// A full volume makes mkdir/auth-state creation fail with ENOSPC. Free the
+// oldest quarantine folders and retry once before surfacing the error.
+async function withAuthSpaceRetry(label, fn) {
+  try {
+    return await fn()
+  } catch (err) {
+    if (err?.code !== 'ENOSPC') throw err
+    console.warn(`⚠️ [Auth] Volume penuh saat ${label}; membersihkan karantina lalu retry.`)
+    await pruneAuthTrash({ maxAgeMs: 0, maxEntries: 3 })
+    return await fn()
+  }
+}
+
 const SERVER_BOOT_TIME = Math.floor(Date.now() / 1000)
 const sessions = new Map()
 const sessionStarts = new Map() // single-flight startSession per number (RC-1)
@@ -608,9 +646,13 @@ async function _startSession(number, options = {}) {
   if (existing?.conn && !existing.removed) return existing
 
   const authPath = getSessionPath(number)
-  fs.mkdirSync(authPath, { recursive: true })
 
-  const { state, saveCreds } = await useMultiFileAuthState(authPath)
+  // A full volume throws ENOSPC here; free the oldest quarantine folders and
+  // retry once so pairing is not blocked by leftover trash.
+  const { state, saveCreds } = await withAuthSpaceRetry(`startSession ${maskNumber(number)}`, async () => {
+    fs.mkdirSync(authPath, { recursive: true })
+    return await useMultiFileAuthState(authPath)
+  })
 
   const session = {
     number,
@@ -1400,7 +1442,7 @@ async function cleanupUnregisteredAuthFolders() {
   }
 
   try {
-    const removed = await authState.cleanupQuarantine(AUTH_ROOT)
+    const removed = await pruneAuthTrash()
     if (removed > 0) console.log(`🧹 ${removed} folder karantina auth lama dibersihkan.`)
   } catch { }
 }
