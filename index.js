@@ -44,7 +44,7 @@ process.on('unhandledRejection', (reason) => {
   // error node is untraceable without knowing which call floated.
   const frames = String(reason?.stack || '')
     .split('\n')
-    .slice(1, 3)
+    .slice(1, 7)
     .map(line => line.trim())
     .join(' <- ')
   console.error('⚠️ [Engine unhandledRejection]:', maskText(reason?.message || reason), frames ? `[${maskText(frames)}]` : '')
@@ -807,16 +807,36 @@ async function _startSession(number, options = {}) {
     return rest
   }
 
+  // Audio + externalAdReply: Baileys sends `mediaType: 1` with only
+  // `thumbnailUrl`, i.e. an ad-reply that claims to carry an image but has no
+  // thumbnail bytes. Recipients can fail to render/deliver that audio, while
+  // the sender's own copy looks fine. The title/artist are already sent as a
+  // normal text message right before, so drop the card for audio only.
+  function stripAudioAdReply(content) {
+    if (!content || typeof content !== 'object') return content
+    if (content.audio === undefined && content.ptt === undefined) return content
+    const ctx = content.contextInfo
+    if (!ctx || !ctx.externalAdReply) return content
+    const next = { ...content, contextInfo: { ...ctx } }
+    delete next.contextInfo.externalAdReply
+    if (Object.keys(next.contextInfo).length === 0) delete next.contextInfo
+    return next
+  }
+
   conn.sendMessage = async (jid, content, options) => {
-    const target = lidMap.resolveSendTarget(jid, content)
+    const target = lidMap.resolveSendTarget(jid, content, `${number}@s.whatsapp.net`)
+    if (target.media === 'audio') content = stripAudioAdReply(content)
+    if (target.blockedSelf) {
+      console.log(`📤 [Send] ${target.media} ${lidMap.jidKind(jid)}->${target.kind} dilewati (nomor bot sendiri) (${maskNumber(number)})`)
+    }
     let res
     if (!target.switched) {
       res = await sendOnce(jid, content, options)
     } else {
       const switchedOptions = withoutCrossNamespaceQuote(options, target.jid)
+      console.log(`📤 [Send] ${target.media} ${lidMap.jidKind(jid)}->${target.kind}${switchedOptions !== options ? ' (quote dilepas)' : ''} (${maskNumber(number)})`)
       try {
         res = await sendOnce(target.jid, content, switchedOptions)
-        console.log(`📤 [Send] ${target.media} ke ${target.kind}${switchedOptions !== options ? ' (quote dilepas)' : ''} (${maskNumber(number)})`)
       } catch (err) {
         // Alternate namespace refused: never lose the media, retry the chat as
         // addressed by WhatsApp (the pre-fix behaviour).

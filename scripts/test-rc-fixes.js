@@ -519,6 +519,42 @@ async function main() {
     lidMap.reset()
   })
 
+  await test('fromMe keys never map a chat JID to our own number', () => {
+    lidMap.reset()
+    lidMap.rememberKey({
+      remoteJid: '113413510455338@lid',
+      fromMe: true,
+      senderLid: '999999999999999@lid',
+      senderPn: '6281901821027@s.whatsapp.net'
+    })
+    assert.strictEqual(lidMap.alternateJid('113413510455338@lid'), null, 'the contact must not be mapped to the bot number')
+    assert.deepStrictEqual(lidMap.alternateJid('999999999999999@lid'), {
+      jid: '6281901821027@s.whatsapp.net',
+      kind: 'pn'
+    })
+    lidMap.reset()
+  })
+
+  await test('media is never re-addressed to the bot own number', () => {
+    lidMap.reset()
+    lidMap.remember('777777777777777@lid', '6281901821027@s.whatsapp.net')
+    const blocked = lidMap.resolveSendTarget(
+      '777777777777777@lid',
+      { audio: Buffer.from('x') },
+      '6281901821027@s.whatsapp.net'
+    )
+    assert.strictEqual(blocked.switched, false)
+    assert.strictEqual(blocked.blockedSelf, true)
+    assert.strictEqual(blocked.jid, '777777777777777@lid')
+    const other = lidMap.resolveSendTarget(
+      '777777777777777@lid',
+      { audio: Buffer.from('x') },
+      '628111111111@s.whatsapp.net'
+    )
+    assert.strictEqual(other.switched, true)
+    lidMap.reset()
+  })
+
   await test('media is re-addressed, text and groups are untouched', () => {
     lidMap.reset()
     lidMap.remember('444444444444444@lid', '628444444444@s.whatsapp.net')
@@ -595,6 +631,7 @@ async function main() {
     assert.ok(indexSrc.includes('transientSendError'), 'closed-socket sends must retry once')
     assert.ok(indexSrc.includes("conn.ev.on('messages.update'"), 'ack errors must be observable')
     assert.ok(indexSrc.includes('[Send]'), 're-addressing must be logged (masked)')
+    assert.ok(indexSrc.includes('stripAudioAdReply'), 'audio must not ship a thumbnail-less externalAdReply')
     const msgSrc = read('lib/msg.js')
     assert.ok(msgSrc.includes('lidMap.rememberKey'), 'inbound stanzas must teach LID<->PN')
     assert.ok(!msgSrc.includes('LID_PN_CACHE_MAX'), 'ad-hoc LID map must live in lid-map.js')
