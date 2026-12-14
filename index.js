@@ -30,6 +30,7 @@ const { createAlertManager } = require('./lib/admin-alerts.js')
 const { createMessageDedup } = require('./lib/message-dedup.js')
 const authState = require('./lib/auth-state.js')
 const { getDispatcher, isHeavyCommand, normalizeCommand } = require('./lib/task-queue.js')
+const lidMap = require('./lib/lid-map.js')
 let handleMessage = require('./Xevo.js')
 
 // RC-5: suppress libsignal key material (rootKey/chainKey/privKey) from logs.
@@ -39,7 +40,14 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ [Engine uncaughtException]:', maskText(err?.message || err))
 })
 process.on('unhandledRejection', (reason) => {
-  console.error('⚠️ [Engine unhandledRejection]:', maskText(reason?.message || reason))
+  // Include the first stack frames: a bare "bad-request" from a Baileys IQ
+  // error node is untraceable without knowing which call floated.
+  const frames = String(reason?.stack || '')
+    .split('\n')
+    .slice(1, 3)
+    .map(line => line.trim())
+    .join(' <- ')
+  console.error('⚠️ [Engine unhandledRejection]:', maskText(reason?.message || reason), frames ? `[${maskText(frames)}]` : '')
 })
 
 // Keep suppressed decrypt errors observable without flooding the log.
@@ -769,16 +777,80 @@ async function _startSession(number, options = {}) {
     })
   }
 
-  // Hook sendMessage agar pesan yang dikirim bot disimpan untuk permintaan retry E2EE WhatsApp HP
+  // Hook sendMessage:
+  // 1. Simpan pesan yang dikirim bot untuk permintaan retry E2EE WhatsApp HP.
+  // 2. Media 1:1 ke chat LID/PN dicoba di namespace satunya (lib/lid-map.js):
+  //    Baileys 6.7.24 bisa menerima chat LID tapi media ke namespace yang salah
+  //    hanya terkirim ke device bot sendiri (centang 1, penerima tidak dapat).
+  // 3. Retry sekali saat socket putus di tengah upload/kirim.
   const originalSendMessage = conn.sendMessage.bind(conn)
-  conn.sendMessage = async (...args) => {
-    const res = await originalSendMessage(...args)
+  const transientSendError = (err) =>
+    /connection closed|connection terminated|stream errored|socket (?:is )?closed|timed out|ECONNRESET|EPIPE|not open/i
+      .test(String(err?.message || err))
+
+  async function sendOnce(jid, content, options) {
+    try {
+      return await originalSendMessage(jid, content, options)
+    } catch (err) {
+      if (!transientSendError(err)) throw err
+      await new Promise(resolve => setTimeout(resolve, 1200))
+      return originalSendMessage(jid, content, options)
+    }
+  }
+
+  function withoutCrossNamespaceQuote(options, targetJid) {
+    if (!options?.quoted?.key) return options
+    const quotedKind = lidMap.jidKind(options.quoted.key.remoteJid)
+    if (quotedKind !== 'lid' && quotedKind !== 'pn') return options
+    if (quotedKind === lidMap.jidKind(targetJid)) return options
+    const { quoted, ...rest } = options
+    return rest
+  }
+
+  conn.sendMessage = async (jid, content, options) => {
+    const target = lidMap.resolveSendTarget(jid, content)
+    let res
+    if (!target.switched) {
+      res = await sendOnce(jid, content, options)
+    } else {
+      const switchedOptions = withoutCrossNamespaceQuote(options, target.jid)
+      try {
+        res = await sendOnce(target.jid, content, switchedOptions)
+        console.log(`📤 [Send] ${target.media} ke ${target.kind}${switchedOptions !== options ? ' (quote dilepas)' : ''} (${maskNumber(number)})`)
+      } catch (err) {
+        // Alternate namespace refused: never lose the media, retry the chat as
+        // addressed by WhatsApp (the pre-fix behaviour).
+        res = await sendOnce(jid, content, options)
+        console.warn(`⚠️ [Send] ${target.media} fallback ke ${lidMap.jidKind(jid)}: ${maskText(err?.message || err)} (${maskNumber(number)})`)
+      }
+    }
     if (res?.key?.id) {
       if (res.message) storeMessage(res.key.id, res.message)
       markMessageProcessed(number, res.key.id)
     }
     return res
   }
+
+  // Delivery diagnostics: surface ack errors (bad MAC / waiting-for-message)
+  // for messages the bot just sent. Baileys' logger is silent and these were
+  // previously invisible.
+  const ackLog = { windowStart: Date.now(), count: 0 }
+  conn.ev.on('messages.update', (updates) => {
+    try {
+      for (const item of updates || []) {
+        const status = item?.update?.status
+        const stubs = item?.update?.messageStubParameters
+        const isError = status === 0 || (Array.isArray(stubs) && stubs.length > 0)
+        if (!isError) continue
+        if (Date.now() - ackLog.windowStart > 60000) {
+          ackLog.windowStart = Date.now()
+          ackLog.count = 0
+        }
+        if (++ackLog.count > 20) continue
+        console.warn(`⚠️ [Ack] pesan gagal/tertahan ke ${lidMap.jidKind(item?.key?.remoteJid)} status=${status ?? '-'} ${maskText(String(stubs?.[0] || ''))} (${maskNumber(number)})`)
+      }
+    } catch { }
+  })
 
   session.conn = conn
   sessions.set(number, session)

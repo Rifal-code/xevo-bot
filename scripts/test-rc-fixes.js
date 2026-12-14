@@ -485,6 +485,67 @@ async function main() {
     assert.strictEqual(store.has('6282', 'legacy-id-1'), true)
   })
 
+  console.log('\n=== LID/PN media addressing (6.7.24 media fan-out) ===')
+  const lidMap = require('../lib/lid-map.js')
+
+  await test('LID<->PN pairs are remembered in both directions', () => {
+    lidMap.reset()
+    assert.strictEqual(lidMap.remember('111111111111111@lid', '628111111111@s.whatsapp.net'), '628111111111@s.whatsapp.net')
+    assert.deepStrictEqual(lidMap.alternateJid('111111111111111@lid'), { jid: '628111111111@s.whatsapp.net', kind: 'pn' })
+    assert.deepStrictEqual(lidMap.alternateJid('628111111111@s.whatsapp.net'), { jid: '111111111111111@lid', kind: 'lid' })
+    lidMap.reset()
+    assert.strictEqual(lidMap.alternateJid('111111111111111@lid'), null)
+  })
+
+  await test('incoming 6.x keys teach direct-chat LID->PN (sender_pn)', () => {
+    lidMap.reset()
+    const learned = lidMap.rememberKey({
+      remoteJid: '222222222222222@lid',
+      senderLid: '222222222222222@lid',
+      senderPn: '628222222222@s.whatsapp.net'
+    })
+    assert.ok(learned > 0)
+    assert.deepStrictEqual(lidMap.alternateJid('222222222222222@lid'), {
+      jid: '628222222222@s.whatsapp.net',
+      kind: 'pn'
+    })
+    lidMap.reset()
+    // Some stanzas only carry sender_pn, without sender_lid.
+    lidMap.rememberKey({ remoteJid: '333333333333333@lid', senderPn: '628333333333@s.whatsapp.net' })
+    assert.deepStrictEqual(lidMap.alternateJid('333333333333333@lid'), {
+      jid: '628333333333@s.whatsapp.net',
+      kind: 'pn'
+    })
+    lidMap.reset()
+  })
+
+  await test('media is re-addressed, text and groups are untouched', () => {
+    lidMap.reset()
+    lidMap.remember('444444444444444@lid', '628444444444@s.whatsapp.net')
+
+    const audio = lidMap.resolveSendTarget('444444444444444@lid', { audio: Buffer.from('x') })
+    assert.strictEqual(audio.switched, true)
+    assert.strictEqual(audio.jid, '628444444444@s.whatsapp.net')
+    assert.strictEqual(audio.media, 'audio')
+
+    assert.strictEqual(lidMap.resolveSendTarget('444444444444444@lid', { text: 'halo' }).switched, false)
+    assert.strictEqual(lidMap.resolveSendTarget('444444444444444@lid', { audio: true }).switched, false)
+    assert.strictEqual(lidMap.resolveSendTarget('120363000000000000@g.us', { video: Buffer.from('x') }).switched, false)
+    assert.strictEqual(lidMap.resolveSendTarget('status@broadcast', { image: Buffer.from('x') }).switched, false)
+    assert.strictEqual(lidMap.resolveSendTarget('555555555555555@lid', { document: Buffer.from('x') }).switched, false, 'unknown LID must keep original target')
+    assert.strictEqual(lidMap.resolveSendTarget('628666666666@s.whatsapp.net', { text: 'x' }).switched, false)
+  })
+
+  await test('LID cache stays bounded', () => {
+    lidMap.reset()
+    for (let i = 0; i < lidMap.MAX_ENTRIES + 25; i++) {
+      const n = String(100000000000000 + i)
+      lidMap.remember(`${n}@lid`, `628${String(i).padStart(9, '0')}@s.whatsapp.net`)
+    }
+    assert.ok(lidMap.size() <= lidMap.MAX_ENTRIES, 'cache must not grow unbounded')
+    lidMap.reset()
+  })
+
   console.log('\n=== Static compatibility checks (Tier 1) ===')
   await test('index.js wires auto-recovery, scheduler, alerts and metrics', () => {
     const src = read('index.js')
@@ -525,6 +586,18 @@ async function main() {
     assert.ok(err, 'verifyMAC must throw on a bad MAC')
     assert.strictEqual(err.message, 'Bad MAC')
     assert.ok(String(err.stack).length < 40, 'Bad MAC must not materialize a stack')
+  })
+  await test('media send path watches ack errors and LID/PN fallback', () => {
+    const indexSrc = read('index.js')
+    assert.ok(indexSrc.includes("require('./lib/lid-map.js')"), 'index.js must load the LID map')
+    assert.ok(indexSrc.includes('resolveSendTarget'), 'sendMessage hook must re-address media')
+    assert.ok(indexSrc.includes('withoutCrossNamespaceQuote'), 'cross-namespace quotes must be dropped')
+    assert.ok(indexSrc.includes('transientSendError'), 'closed-socket sends must retry once')
+    assert.ok(indexSrc.includes("conn.ev.on('messages.update'"), 'ack errors must be observable')
+    assert.ok(indexSrc.includes('[Send]'), 're-addressing must be logged (masked)')
+    const msgSrc = read('lib/msg.js')
+    assert.ok(msgSrc.includes('lidMap.rememberKey'), 'inbound stanzas must teach LID<->PN')
+    assert.ok(!msgSrc.includes('LID_PN_CACHE_MAX'), 'ad-hoc LID map must live in lid-map.js')
   })
   await test('server.js exposes runtime metrics on /healthz', () => {
     const src = read('server.js')
