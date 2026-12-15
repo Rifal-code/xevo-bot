@@ -1,6 +1,7 @@
 'use strict';
 
 const groupDb = require('../../lib/group-db.js');
+const { isSenderAdmin, isBotAdmin } = require('../../lib/group-admin.js');
 
 module.exports = {
   name: 'antilink',
@@ -17,15 +18,12 @@ module.exports = {
     try {
       const groupMetadata = await conn.groupMetadata(m.chat);
       const participants = groupMetadata?.participants || [];
-      const botNumber = (conn.user?.id || '').replace(/:\d+@/, '@').split('@')[0];
-      const botParticipant = participants.find(p => p.id.split('@')[0] === botNumber);
-      const isBotAdmin = !!botParticipant?.admin;
+      const botIsAdmin = isBotAdmin(participants, conn);
 
-      const senderNumber = (m.sender || '').split('@')[0];
-      const senderParticipant = participants.find(p => p.id.split('@')[0] === senderNumber);
-      const isSenderAdmin = !!senderParticipant?.admin;
-
-      if (!isSenderAdmin) {
+      // LID-addressed groups identify participants by @lid while the message
+      // may carry the phone number (and vice versa); the helper compares all
+      // known identities, including fromMe messages sent from the bot's phone.
+      if (!isSenderAdmin(participants, m)) {
         return reply('❌ Hanya *Admin Grup* yang berhak mengaktifkan atau menonaktifkan anti-link.');
       }
 
@@ -40,7 +38,7 @@ module.exports = {
           '• `.antilink on` — Mengaktifkan perlindungan anti-link',
           '• `.antilink off` — Menonaktifkan anti-link',
           '',
-          isBotAdmin 
+          botIsAdmin
             ? '✅ Bot sudah menjadi Admin grup (dapat menghapus pesan otomatis).'
             : '⚠️ _Catatan: Jadikan bot sebagai Admin grup agar bot bisa menghapus link secara otomatis._'
         ].join('\n'));
@@ -50,7 +48,7 @@ module.exports = {
       groupDb.setGroupConfig(m.chat, { antilink: enable });
 
       if (enable) {
-        const warningAdmin = !isBotAdmin ? '\n\n⚠️ *Perhatian:* Jadikan bot sebagai Admin agar bot memiliki wewenang untuk menghapus link secara otomatis!' : '';
+        const warningAdmin = !botIsAdmin ? '\n\n⚠️ *Perhatian:* Jadikan bot sebagai Admin agar bot memiliki wewenang untuk menghapus link secara otomatis!' : '';
         return reply(`🛡️ *ANTI-LINK DIAKTIFKAN*\nSetiap link grup WhatsApp yang dikirimkan oleh member biasa akan otomatis dihapus oleh bot.${warningAdmin}`);
       } else {
         return reply('🛡️ *ANTI-LINK DINONAKTIFKAN*\nMember grup sekarang bebas mengirimkan link.');

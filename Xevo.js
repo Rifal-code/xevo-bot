@@ -17,6 +17,8 @@ const util = require('util')
 const { randomInt } = require('crypto')
 const pluginLoader = require('./lib/plugin-loader.js')
 const groupDb = require('./lib/group-db.js')
+const { isSenderAdmin, isBotAdmin } = require('./lib/group-admin.js')
+const { maskNumber } = require('./lib/log-redact.js')
 const afk = require('./lib/afk.js')
 const gameSession = require('./lib/game-session.js')
 
@@ -292,15 +294,14 @@ module.exports = async (conn, m) => {
           const groupMetadata = await conn.groupMetadata(m.chat)
           const participants = groupMetadata?.participants || []
           const senderNum = (m.sender || '').split('@')[0]
-          const isSenderAdmin = participants.some(p => p.id.split('@')[0] === senderNum && p.admin)
 
-          // Admin grup bebas kirim link
-          if (!isSenderAdmin) {
-            const botNum = (conn.user?.id || '').replace(/:\d+@/, '@').split('@')[0]
-            const isBotAdmin = participants.some(p => p.id.split('@')[0] === botNum && p.admin)
-
-            if (isBotAdmin) {
+          // Admin grup bebas kirim link. Identitas dicek lewat LID *dan* nomor
+          // telepon: grup LID menulis peserta sebagai @lid sementara pesan bisa
+          // membawa @s.whatsapp.net (atau sebaliknya).
+          if (!isSenderAdmin(participants, m)) {
+            if (isBotAdmin(participants, conn)) {
               await conn.sendMessage(m.chat, { delete: m.key })
+              console.log(`🗑️ [AntiLink] link grup dihapus dari ${maskNumber(senderNum)}`)
               await conn.sendMessage(m.chat, {
                 text: `⚠️ *ANTI-LINK DETECTED*\nMaaf @${senderNum}, link grup WhatsApp dilarang di sini! Pesan Anda telah dihapus.`,
                 mentions: [m.sender]

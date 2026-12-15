@@ -582,6 +582,52 @@ async function main() {
     lidMap.reset()
   })
 
+  console.log('\n=== Group admin (LID/PN) and antilink ===')
+  const groupAdmin = require('../lib/group-admin.js')
+
+  await test('admin check matches LID participants by phone number (fromMe)', () => {
+    const participants = [
+      { id: '111111111111111@lid', jid: '628111111111@s.whatsapp.net', lid: '111111111111111@lid', admin: 'admin' },
+      { id: '222222222222222@lid', jid: '628222222222@s.whatsapp.net', lid: '222222222222222@lid', admin: null }
+    ]
+    const fromMe = { sender: '628111111111@s.whatsapp.net', key: { fromMe: true } }
+    assert.strictEqual(groupAdmin.isSenderAdmin(participants, fromMe), true)
+    assert.strictEqual(groupAdmin.isSenderAdmin(participants, { sender: '222222222222222@lid' }), false)
+  })
+
+  await test('admin check matches PN participants by LID and vice versa', () => {
+    const pnList = [{ id: '628333333333@s.whatsapp.net', lid: '333333333333333@lid', admin: 'superadmin' }]
+    assert.strictEqual(groupAdmin.isSenderAdmin(pnList, { sender: '333333333333333@lid' }), true)
+    assert.strictEqual(groupAdmin.isSenderAdmin(pnList, { sender: '628333333333:7@s.whatsapp.net' }), true)
+    const lidList = [{ id: '444444444444444@lid', jid: '628444444444@s.whatsapp.net', admin: 'admin' }]
+    assert.strictEqual(groupAdmin.isSenderAdmin(lidList, { sender: '628444444444@s.whatsapp.net' }), true)
+  })
+
+  await test('bot admin detection uses both conn.user.id and conn.user.lid', () => {
+    const participants = [{ id: '999999999999999@lid', admin: 'admin' }]
+    const conn = { user: { id: '6281901821027:12@s.whatsapp.net', lid: '999999999999999@lid' } }
+    assert.strictEqual(groupAdmin.isBotAdmin(participants, conn), true)
+    assert.strictEqual(groupAdmin.isBotAdmin([{ id: '111111111111111@lid', admin: null }], conn), false)
+    assert.strictEqual(groupAdmin.jidNumber('6281901821027:12@s.whatsapp.net'), '6281901821027')
+  })
+
+  await test('group config is stored on the persistent auth volume', async () => {
+    const os = require('os')
+    const dbFile = path.join(os.tmpdir(), `pecado-groups-${process.pid}-${Date.now()}.json`)
+    process.env.GROUP_DB_PATH = dbFile
+    const dbModulePath = require.resolve('../lib/group-db.js')
+    delete require.cache[dbModulePath]
+    const db = require(dbModulePath)
+    db.setGroupConfig('120363000000000001@g.us', { antilink: true })
+    delete require.cache[dbModulePath]
+    const reloaded = require(dbModulePath)
+    assert.strictEqual(reloaded.isAntilinkEnabled('120363000000000001@g.us'), true)
+    assert.ok(fs.existsSync(dbFile), 'group db file must be written')
+    fs.unlinkSync(dbFile)
+    delete process.env.GROUP_DB_PATH
+    delete require.cache[dbModulePath]
+  })
+
   console.log('\n=== Static compatibility checks (Tier 1) ===')
   await test('index.js wires auto-recovery, scheduler, alerts and metrics', () => {
     const src = read('index.js')
@@ -635,6 +681,21 @@ async function main() {
     const msgSrc = read('lib/msg.js')
     assert.ok(msgSrc.includes('lidMap.rememberKey'), 'inbound stanzas must teach LID<->PN')
     assert.ok(!msgSrc.includes('LID_PN_CACHE_MAX'), 'ad-hoc LID map must live in lid-map.js')
+  })
+  await test('antilink and Xevo use LID/PN-aware admin checks', () => {
+    const xevoSrc = read('Xevo.js')
+    assert.ok(xevoSrc.includes("require('./lib/group-admin.js')"))
+    assert.ok(xevoSrc.includes('isSenderAdmin(participants, m)'))
+    assert.ok(xevoSrc.includes('isBotAdmin(participants, conn)'))
+    assert.ok(!xevoSrc.includes("p.id.split('@')[0] === senderNum"), 'old PN-only admin check must be gone')
+    assert.ok(xevoSrc.includes('[AntiLink] link grup dihapus'), 'deletions must be observable')
+    const pluginSrc = read('plugins/group/antilink.js')
+    assert.ok(pluginSrc.includes("require('../../lib/group-admin.js')"))
+    assert.ok(pluginSrc.includes('isSenderAdmin(participants, m)'))
+    assert.ok(!pluginSrc.includes("p.id.split('@')[0] === senderNumber"))
+    const dbSrc = read('lib/group-db.js')
+    assert.ok(dbSrc.includes("path.join(AUTH_ROOT, 'groups.json')"), 'group db must live on the auth volume')
+    assert.ok(dbSrc.includes('migrateLegacyDb'), 'legacy data/groups.json must be migrated once')
   })
   await test('server.js exposes runtime metrics on /healthz', () => {
     const src = read('server.js')
