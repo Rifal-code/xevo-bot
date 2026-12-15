@@ -622,10 +622,48 @@ async function main() {
     delete require.cache[dbModulePath]
     const reloaded = require(dbModulePath)
     assert.strictEqual(reloaded.isAntilinkEnabled('120363000000000001@g.us'), true)
+    assert.strictEqual(reloaded.isMemberLockEnabled('120363000000000001@g.us'), false)
+    reloaded.setGroupConfig('120363000000000001@g.us', { memberLock: true })
+    delete require.cache[dbModulePath]
+    const reloadedLock = require(dbModulePath)
+    assert.strictEqual(reloadedLock.isMemberLockEnabled('120363000000000001@g.us'), true)
+    assert.strictEqual(reloadedLock.isAntilinkEnabled('120363000000000001@g.us'), true, 'settings must not overwrite each other')
     assert.ok(fs.existsSync(dbFile), 'group db file must be written')
     fs.unlinkSync(dbFile)
     delete process.env.GROUP_DB_PATH
     delete require.cache[dbModulePath]
+  })
+
+  await test('group member lock lets admins, owner and the bot through only', async () => {
+    const groupAccess = require('../lib/group-access.js')
+    const participants = [
+      { id: '111111111111111@lid', jid: '628111111111@s.whatsapp.net', lid: '111111111111111@lid', admin: 'admin' },
+      { id: '222222222222222@lid', jid: '628222222222@s.whatsapp.net', lid: '222222222222222@lid', admin: null }
+    ]
+    let calls = 0
+    const conn = {
+      groupMetadata: async () => {
+        calls++
+        return { participants }
+      }
+    }
+    const config = { ownerNumber: '628999999999' }
+    const member = { isGroup: true, chat: '120363000000000001@g.us', sender: '628222222222@s.whatsapp.net' }
+    const admin = { ...member, sender: '111111111111111@lid' }
+    const owner = { ...member, sender: '628999999999@s.whatsapp.net' }
+    const ownerViaPn = { ...member, sender: '333333333333333@lid', key: { participantPn: '628999999999@s.whatsapp.net' } }
+    const fromMe = { ...member, fromMe: true, sender: '6281901821027@s.whatsapp.net' }
+    const dm = { isGroup: false, chat: '628222222222@s.whatsapp.net', sender: '628222222222@s.whatsapp.net' }
+
+    groupAccess.resetCache()
+    assert.strictEqual(await groupAccess.canUseBot({ conn, m: member, config }), false)
+    assert.strictEqual(await groupAccess.canUseBot({ conn, m: admin, config }), true)
+    assert.strictEqual(await groupAccess.canUseBot({ conn, m: owner, config }), true)
+    assert.strictEqual(await groupAccess.canUseBot({ conn, m: ownerViaPn, config }), true)
+    assert.strictEqual(await groupAccess.canUseBot({ conn, m: fromMe, config }), true)
+    assert.strictEqual(await groupAccess.canUseBot({ conn, m: dm, config }), true)
+    assert.strictEqual(calls, 1, 'group metadata must be cached across checks')
+    groupAccess.resetCache()
   })
 
   console.log('\n=== Static compatibility checks (Tier 1) ===')
@@ -696,6 +734,20 @@ async function main() {
     const dbSrc = read('lib/group-db.js')
     assert.ok(dbSrc.includes("path.join(AUTH_ROOT, 'groups.json')"), 'group db must live on the auth volume')
     assert.ok(dbSrc.includes('migrateLegacyDb'), 'legacy data/groups.json must be migrated once')
+  })
+  await test('botlock gates member commands and is documented in the menu', () => {
+    const xevoSrc = read('Xevo.js')
+    assert.ok(xevoSrc.includes('isMemberLockEnabled(m.chat)'), 'command dispatch must honour the member lock')
+    assert.ok(xevoSrc.includes('groupAccess.canUseBot'), 'gate must use the LID/PN-aware access helper')
+    assert.ok(xevoSrc.includes('*.botlock* on/off'), 'botlock must be listed in .allmenu')
+    const pluginSrc = read('plugins/group/member-lock.js')
+    assert.ok(pluginSrc.includes("name: 'botlock'"))
+    assert.ok(pluginSrc.includes('isSenderAdmin(participants, m)'), 'only admins may toggle the lock')
+    assert.ok(pluginSrc.includes('isOwnerMessage(m)'), 'owner must be able to unlock')
+    assert.ok(pluginSrc.includes('memberLock: enabled'))
+    const lockSrc = read('lib/group-access.js')
+    assert.ok(lockSrc.includes('CACHE_TTL_MS'), 'metadata lookups must be cached')
+    assert.ok(lockSrc.includes("require('./group-admin.js')"))
   })
   await test('server.js exposes runtime metrics on /healthz', () => {
     const src = read('server.js')

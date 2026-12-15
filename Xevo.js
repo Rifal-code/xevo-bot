@@ -18,7 +18,8 @@ const { randomInt } = require('crypto')
 const pluginLoader = require('./lib/plugin-loader.js')
 const groupDb = require('./lib/group-db.js')
 const { isSenderAdmin, isBotAdmin } = require('./lib/group-admin.js')
-const { maskNumber } = require('./lib/log-redact.js')
+const groupAccess = require('./lib/group-access.js')
+const { maskNumber, maskText } = require('./lib/log-redact.js')
 const afk = require('./lib/afk.js')
 const gameSession = require('./lib/game-session.js')
 
@@ -61,6 +62,17 @@ function getMenuImageBuffer() {
   return menuImageCache
 }
 let allMenuTemplate = null
+
+// `.botlock on` blocks ordinary members; log the first ignored command per
+// group per minute instead of one line for every message a member sends.
+const memberLockLogAt = new Map()
+function logMemberLockBlocked(chat, sender) {
+  const now = Date.now()
+  if (now - (memberLockLogAt.get(chat) || 0) < 60_000) return
+  if (memberLockLogAt.size > 200) memberLockLogAt.clear()
+  memberLockLogAt.set(chat, now)
+  console.log(`🔒 [MemberLock] perintah dari ${maskNumber(sender)} diabaikan (member)`)
+}
 
 function getNumber(jid = '') {
   return String(jid).split('@')[0].replace(/\D/g, '')
@@ -415,6 +427,22 @@ module.exports = async (conn, m) => {
 
     const reply = m.reply.bind(m)
 
+    // Mode grup: saat `.botlock on`, member biasa tidak mendapat respons bot.
+    // Admin grup, owner, dan pesan dari akun bot sendiri tetap dilayani.
+    if (m.isGroup && groupDb.isMemberLockEnabled(m.chat)) {
+      let allowed = true
+      try {
+        allowed = await groupAccess.canUseBot({ conn, m })
+      } catch (err) {
+        // Fail open: gangguan jaringan jangan sampai mengunci seluruh grup.
+        console.error('❌ [MemberLock] gagal cek admin grup:', maskText(err?.message || err))
+      }
+      if (!allowed) {
+        logMemberLockBlocked(m.chat, m.sender)
+        return
+      }
+    }
+
     // Cek apakah perintah cocok dengan plugin modular (Downloader, Tools, dll)
     const pluginHandled = await pluginLoader.handlePluginCommand({
       conn,
@@ -532,6 +560,8 @@ module.exports = async (conn, m) => {
           '│    _Mention seluruh anggota grup_',
           '│ ⭔ *.antilink* on/off',
           '│    _Auto hapus link grup_',
+          '│ ⭔ *.botlock* on/off',
+          '│    _Kunci akses bot untuk member_',
           '│ ⭔ *.kick* @tag   *.add* 628xxx',
           '│ ⭔ *.promote* @tag *.demote* @tag',
           '│ ⭔ *.open*        *.close*',
