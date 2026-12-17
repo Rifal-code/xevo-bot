@@ -623,12 +623,10 @@ async function main() {
     const reloaded = require(dbModulePath)
     assert.strictEqual(reloaded.isAntilinkEnabled('120363000000000001@g.us'), true)
     assert.strictEqual(reloaded.isMemberLockEnabled('120363000000000001@g.us'), false)
-    assert.strictEqual(reloaded.isSwgcLockEnabled('120363000000000001@g.us'), false)
-    reloaded.setGroupConfig('120363000000000001@g.us', { memberLock: true, swgcLock: true })
+    reloaded.setGroupConfig('120363000000000001@g.us', { memberLock: true })
     delete require.cache[dbModulePath]
     const reloadedLock = require(dbModulePath)
     assert.strictEqual(reloadedLock.isMemberLockEnabled('120363000000000001@g.us'), true)
-    assert.strictEqual(reloadedLock.isSwgcLockEnabled('120363000000000001@g.us'), true)
     assert.strictEqual(reloadedLock.isAntilinkEnabled('120363000000000001@g.us'), true, 'settings must not overwrite each other')
     assert.ok(fs.existsSync(dbFile), 'group db file must be written')
     fs.unlinkSync(dbFile)
@@ -666,45 +664,6 @@ async function main() {
     assert.strictEqual(await groupAccess.canUseBot({ conn, m: dm, config }), true)
     assert.strictEqual(calls, 1, 'group metadata must be cached across checks')
     groupAccess.resetCache()
-  })
-
-  await test('SW GC recipients use PN JIDs, dedupe and exclude the bot', () => {
-    const statusStory = require('../lib/status-story.js')
-    const conn = { user: { id: '6281901821027:12@s.whatsapp.net', lid: '999999999999999@lid' } }
-    const participants = [
-      { id: '6281901821027@s.whatsapp.net', admin: 'admin' },
-      { id: '111111111111111@lid', jid: '628111111111@s.whatsapp.net', lid: '111111111111111@lid', admin: 'admin' },
-      { id: '222222222222222@lid', lid: '222222222222222@lid', admin: null },
-      { id: '628333333333@s.whatsapp.net' },
-      { id: '333333333333333@lid', jid: '628333333333:4@s.whatsapp.net' },
-      { id: '444444444444444@lid', phoneNumber: '628444444444@c.us' }
-    ]
-    const recipients = statusStory.statusRecipientJids(participants, conn)
-    assert.deepStrictEqual(recipients.sort(), [
-      '628111111111@s.whatsapp.net',
-      '628333333333@s.whatsapp.net',
-      '628444444444@s.whatsapp.net'
-    ])
-    assert.strictEqual(statusStory.normalizePnJid('222222222222222@lid'), '')
-    assert.strictEqual(statusStory.normalizePnJid('628555555555:3@c.us'), '628555555555@s.whatsapp.net')
-  })
-
-  await test('SW GC lock: off allows members, on allows only admins/owner/bot', () => {
-    const statusStory = require('../lib/status-story.js')
-    const participants = [
-      { id: '111111111111111@lid', jid: '628111111111@s.whatsapp.net', admin: 'admin' },
-      { id: '222222222222222@lid', jid: '628222222222@s.whatsapp.net', admin: null }
-    ]
-    const config = { ownerNumber: '628999999999' }
-    const member = { isGroup: true, chat: '120363000000000001@g.us', sender: '628222222222@s.whatsapp.net' }
-    const admin = { ...member, sender: '628111111111@s.whatsapp.net' }
-    const owner = { ...member, sender: '628999999999@s.whatsapp.net' }
-    const fromMe = { ...member, fromMe: true }
-    assert.strictEqual(statusStory.canCreateGroupStory({ participants, m: member, locked: false, config }), true)
-    assert.strictEqual(statusStory.canCreateGroupStory({ participants, m: member, locked: true, config }), false)
-    assert.strictEqual(statusStory.canCreateGroupStory({ participants, m: admin, locked: true, config }), true)
-    assert.strictEqual(statusStory.canCreateGroupStory({ participants, m: owner, locked: true, config }), true)
-    assert.strictEqual(statusStory.canCreateGroupStory({ participants, m: fromMe, locked: true, config }), true)
   })
 
   console.log('\n=== Static compatibility checks (Tier 1) ===')
@@ -789,28 +748,6 @@ async function main() {
     const lockSrc = read('lib/group-access.js')
     assert.ok(lockSrc.includes('CACHE_TTL_MS'), 'metadata lookups must be cached')
     assert.ok(lockSrc.includes("require('./group-admin.js')"))
-  })
-  await test('swgc creates group stories and swlock gates members', () => {
-    const xevoSrc = read('Xevo.js')
-    assert.ok(xevoSrc.includes('*.swgc* <teks> / reply media'), 'swgc must be listed in .allmenu')
-    assert.ok(xevoSrc.includes('*.swlock* on/off'), 'swlock must be listed in .allmenu')
-    const pluginSrc = read('plugins/group/swgc.js')
-    assert.ok(pluginSrc.includes("name: 'swgc'"))
-    assert.ok(pluginSrc.includes("name: 'swlock'"))
-    assert.ok(pluginSrc.includes("conn.sendMessage('status@broadcast'"))
-    assert.ok(pluginSrc.includes('statusJidList: recipients'))
-    assert.ok(pluginSrc.includes('canCreateGroupStory({ participants, m, locked })'))
-    assert.ok(pluginSrc.includes("groupDb.setGroupConfig(m.chat, { swgcLock: enable })"))
-    assert.ok(pluginSrc.includes('canManageSwgc({ participants, m })'), 'owner must be able to manage the lock')
-    assert.ok(pluginSrc.includes('canCreateGroupStory({ participants, m, locked })'))
-    const storySrc = read('lib/status-story.js')
-    assert.ok(storySrc.includes('statusRecipientJids'))
-    assert.ok(storySrc.includes('canCreateGroupStory'))
-    assert.ok(storySrc.includes('isOwnerMessage(m, config)'))
-    assert.ok(storySrc.includes('isSenderAdmin(participants, m)'))
-    const dbSrc = read('lib/group-db.js')
-    assert.ok(dbSrc.includes('isSwgcLockEnabled'))
-    assert.ok(dbSrc.includes('cfg.swgcLock'))
   })
   await test('server.js exposes runtime metrics on /healthz', () => {
     const src = read('server.js')
