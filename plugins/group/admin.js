@@ -1,5 +1,34 @@
 'use strict';
 
+const {
+  isSenderAdmin,
+  findParticipant,
+  connectionJids
+} = require('../../lib/group-admin.js');
+const { isOwnerMessage } = require('../../lib/group-access.js');
+const groupStrikes = require('../../lib/group-strikes.js');
+
+function cleanNumber(raw) {
+  let number = String(raw || '').replace(/\D/g, '');
+  if (number.startsWith('0')) number = '62' + number.slice(1);
+  return number;
+}
+
+function targetJidFrom(m, args, allowNumber = true) {
+  const mentioned = m.mentionedJid || m.msg?.contextInfo?.mentionedJid || [];
+  if (m.quoted?.sender) return m.quoted.sender;
+  if (mentioned[0]) return mentioned[0];
+  if (allowNumber && args[0]) {
+    const number = cleanNumber(args[0]);
+    if (number.length >= 8) return `${number}@s.whatsapp.net`;
+  }
+  return null;
+}
+
+function mentionJid(target, fallback) {
+  return target?.id || target?.jid || fallback;
+}
+
 module.exports = {
   name: 'kick',
   aliases: ['add'],
@@ -15,96 +44,87 @@ module.exports = {
     try {
       const groupMetadata = await conn.groupMetadata(m.chat);
       const participants = groupMetadata?.participants || [];
+      const botParticipant = findParticipant(participants, connectionJids(conn));
 
-      // Cek apakah bot adalah admin
-      const botNumber = (conn.user?.id || '').replace(/:\d+@/, '@').split('@')[0];
-      const botParticipant = participants.find(p => p.id.split('@')[0] === botNumber);
-      const isBotAdmin = !!botParticipant?.admin;
-
-      if (!isBotAdmin) {
+      if (!botParticipant?.admin) {
         return reply('❌ Bot harus menjadi *Admin Grup* terlebih dahulu agar dapat mengelola anggota.');
       }
 
-      // Cek apakah pengirim adalah admin
-      const senderNumber = (m.sender || '').split('@')[0];
-      const senderParticipant = participants.find(p => p.id.split('@')[0] === senderNumber);
-      const isSenderAdmin = !!senderParticipant?.admin;
-
-      if (!isSenderAdmin) {
+      const senderAllowed = m.fromMe || isOwnerMessage(m) || isSenderAdmin(participants, m);
+      if (!senderAllowed) {
         return reply('❌ Perintah ini hanya dapat dijalankan oleh *Admin Grup*.');
       }
 
       const isKick = command.toLowerCase() === 'kick';
 
       if (isKick) {
-        // Tentukan target kick dari: reply, mention, atau argumen
-        let targetJid = null;
-        if (m.quoted?.sender) {
-          targetJid = m.quoted.sender;
-        } else if (m.msg?.contextInfo?.mentionedJid?.[0]) {
-          targetJid = m.msg.contextInfo.mentionedJid[0];
-        } else if (args[0]) {
-          const cleanNum = args[0].replace(/\D/g, '');
-          if (cleanNum) targetJid = `${cleanNum}@s.whatsapp.net`;
+        const targetJidInput = targetJidFrom(m, args);
+        if (!targetJidInput) {
+          return reply('⚠️ *Cara Kick Member:*\nReply pesan member yang ingin di-kick atau ketik: `.kick @mention`');
         }
 
-        if (!targetJid) {
-          return reply('📌 *Cara Kick Member:*\nReply pesan member yang ingin di-kick atau ketik: `.kick @mention`');
+        const targetParticipant = findParticipant(participants, [targetJidInput]);
+        if (!targetParticipant) {
+          return reply(`❌ Nomor @${groupStrikes.displayNumber({ id: targetJidInput })} tidak ditemukan di dalam grup ini.`, null, {
+            mentions: [targetJidInput]
+          });
         }
 
-        const targetNumber = targetJid.split('@')[0];
+        const targetId = mentionJid(targetParticipant, targetJidInput);
+        const targetNumber = groupStrikes.displayNumber(targetParticipant);
 
-        // Mencegah kick bot sendiri
-        if (targetNumber === botNumber) {
+        // Jangan sampai bot mengeluarkan dirinya sendiri.
+        if (groupStrikes.isBotMember(participants, conn, targetParticipant)) {
           return reply('⚠️ Bot tidak bisa mengeluarkan dirinya sendiri.');
         }
 
-        // Mencegah kick sesama admin grup
-        const targetParticipant = participants.find(p => p.id.split('@')[0] === targetNumber);
-        if (targetParticipant?.admin) {
+        // Admin dan owner grup tidak boleh di-kick lewat perintah ini.
+        if (targetParticipant.admin) {
           return reply('⚠️ Tidak dapat mengeluarkan sesama *Admin Grup*.');
         }
 
-        await conn.groupParticipantsUpdate(m.chat, [targetJid], 'remove');
+        const res = await conn.groupParticipantsUpdate(m.chat, [targetId], 'remove');
+        const status = res?.[0]?.status;
+        if (status && status !== '200') {
+          return reply(`❌ Gagal mengeluarkan @${targetNumber} dari grup (status: ${status}).`, null, {
+            mentions: [targetId]
+          });
+        }
+
+        groupStrikes.resetViolation(m.chat, targetParticipant);
         return reply(`✅ Berhasil mengeluarkan @${targetNumber} dari grup.`, null, {
+          mentions: [targetId]
+        });
+      }
+
+      // Perintah .add
+      const number = cleanNumber(args[0]);
+      if (!number || number.length < 9) {
+        return reply('⚠️ *Cara Tambah Member:*\nKetik: `.add 628xxxxxxxxxx` (Gunakan kode negara, misal 628xxx)');
+      }
+
+      const targetJid = `${number}@s.whatsapp.net`;
+      const existing = findParticipant(participants, [targetJid]);
+      if (existing) {
+        return reply(`ℹ️ Nomor @${number} sudah berada di dalam grup ini.`, null, {
+          mentions: [mentionJid(existing, targetJid)]
+        });
+      }
+
+      const res = await conn.groupParticipantsUpdate(m.chat, [targetJid], 'add');
+      const status = res?.[0]?.status;
+
+      if (status === '403') {
+        return reply(`❌ Gagal menambahkan @${number} secara langsung karena privasi akun target. Silakan kirimkan link undangan grup kepadanya.`, null, {
           mentions: [targetJid]
         });
-      } else {
-        // Perintah .add
-        let rawTarget = args[0] ? args[0].replace(/\D/g, '') : '';
-        if (rawTarget.startsWith('0')) {
-          rawTarget = '62' + rawTarget.slice(1);
-        }
-
-        if (!rawTarget || rawTarget.length < 9) {
-          return reply('📌 *Cara Tambah Member:*\nKetik: `.add 628xxxxxxxxxx` (Gunakan kode negara, misal 628xxx)');
-        }
-
-        const targetJid = `${rawTarget}@s.whatsapp.net`;
-
-        // Cek apakah target sudah ada di grup
-        const alreadyIn = participants.some(p => p.id.split('@')[0] === rawTarget);
-        if (alreadyIn) {
-          return reply(`ℹ️ Nomor @${rawTarget} sudah berada di dalam grup ini.`, null, {
-            mentions: [targetJid]
-          });
-        }
-
-        const res = await conn.groupParticipantsUpdate(m.chat, [targetJid], 'add');
-        const status = res?.[0]?.status;
-
-        if (status === '403') {
-          return reply(`⚠️ Gagal menambahkan @${rawTarget} secara langsung karena privasi akun target. Silakan kirimkan link undangan grup kepadanya.`, null, {
-            mentions: [targetJid]
-          });
-        } else if (status === '408' || status === '409') {
-          return reply(`ℹ️ Nomor @${rawTarget} baru saja keluar dari grup ini atau sudah ada di dalam grup.`);
-        } else {
-          return reply(`✅ Berhasil menambahkan @${rawTarget} ke dalam grup!`, null, {
-            mentions: [targetJid]
-          });
-        }
+      } else if (status === '408' || status === '409') {
+        return reply(`ℹ️ Nomor @${number} baru saja keluar dari grup ini atau sudah ada di dalam grup.`);
       }
+
+      return reply(`✅ Berhasil menambahkan @${number} ke dalam grup!`, null, {
+        mentions: [targetJid]
+      });
     } catch (err) {
       console.error('❌ Error group admin command:', err);
       return reply('❌ Terjadi kesalahan: ' + (err?.message || err));

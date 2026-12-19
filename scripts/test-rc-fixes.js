@@ -666,6 +666,100 @@ async function main() {
     groupAccess.resetCache()
   })
 
+  await test('violation strikes persist per group, cap at 3 and keep other settings', async () => {
+    const os = require('os')
+    const dbFile = path.join(os.tmpdir(), `pecado-strikes-${process.pid}-${Date.now()}.json`)
+    process.env.GROUP_DB_PATH = dbFile
+    const dbPath = require.resolve('../lib/group-db.js')
+    const strikesPath = require.resolve('../lib/group-strikes.js')
+    delete require.cache[dbPath]
+    delete require.cache[strikesPath]
+    const db = require(dbPath)
+    const chat = '120363000000000010@g.us'
+    const key = 'lid:222222222222222'
+
+    db.setGroupConfig(chat, { antilink: true, memberLock: true })
+    assert.strictEqual(db.getStrike(chat, key), null)
+    assert.strictEqual(db.addStrike(chat, key, 'link').count, 1)
+    assert.strictEqual(db.addStrike(chat, key, 'link').count, 2)
+    assert.strictEqual(db.addStrike(chat, key, 'toxic').count, 3)
+    assert.strictEqual(db.addStrike(chat, key, 'extra').count, 3, 'strikes must cap at 3')
+    assert.strictEqual(db.getStrike(chat, key).reasons.length, 4)
+
+    delete require.cache[dbPath]
+    const reloaded = require(dbPath)
+    assert.strictEqual(reloaded.getStrike(chat, key).count, 3)
+    assert.strictEqual(reloaded.isAntilinkEnabled(chat), true)
+    assert.strictEqual(reloaded.isMemberLockEnabled(chat), true, 'strikes must not overwrite settings')
+    assert.strictEqual(reloaded.resetStrike(chat, key), true)
+    assert.strictEqual(reloaded.getStrike(chat, key), null)
+    assert.strictEqual(reloaded.resetStrike(chat, key), false)
+
+    fs.unlinkSync(dbFile)
+    delete process.env.GROUP_DB_PATH
+    delete require.cache[dbPath]
+    delete require.cache[strikesPath]
+  })
+
+  await test('third violation auto-kicks member only when the bot is admin', async () => {
+    const os = require('os')
+    const dbFile = path.join(os.tmpdir(), `pecado-autokick-${process.pid}-${Date.now()}.json`)
+    process.env.GROUP_DB_PATH = dbFile
+    const dbPath = require.resolve('../lib/group-db.js')
+    const strikesPath = require.resolve('../lib/group-strikes.js')
+    delete require.cache[dbPath]
+    delete require.cache[strikesPath]
+    require(dbPath)
+    const strikes = require(strikesPath)
+    const chat = '120363000000000011@g.us'
+    const participants = [
+      { id: '999999999999999@lid', jid: '628999999999@s.whatsapp.net', admin: 'admin' },
+      { id: '111111111111111@lid', jid: '628111111111@s.whatsapp.net', admin: 'admin' },
+      { id: '222222222222222@lid', jid: '628222222222@s.whatsapp.net', admin: null },
+      { id: '333333333333333@lid', jid: '628333333333@s.whatsapp.net', admin: null }
+    ]
+    const conn = {
+      user: { id: '628999999999:12@s.whatsapp.net', lid: '999999999999999@lid' },
+      removed: [],
+      groupParticipantsUpdate: async (jid, ids, action) => {
+        conn.removed.push({ jid, ids, action })
+        return [{ status: '200' }]
+      }
+    }
+    const admin = participants[1]
+    const member = participants[2]
+    const otherMember = participants[3]
+
+    assert.strictEqual(strikes.senderParticipant(participants, { sender: member.jid }).id, member.id, 'PN sender must resolve to LID participant')
+    const adminViolation = strikes.recordViolation({ groupId: chat, participants, participant: admin, reason: 'x', conn })
+    assert.strictEqual(adminViolation.ok, false)
+    assert.strictEqual(adminViolation.reason, 'admin_exempt')
+
+    assert.strictEqual(strikes.recordViolation({ groupId: chat, participants, participant: member, reason: 'link', conn }).count, 1)
+    assert.strictEqual(strikes.recordViolation({ groupId: chat, participants, participant: member, reason: 'link', conn }).count, 2)
+    assert.strictEqual(conn.removed.length, 0, 'must not kick before 3 violations')
+    assert.strictEqual(strikes.recordViolation({ groupId: chat, participants, participant: member, reason: 'link', conn }).count, 3)
+
+    const kicked = await strikes.tryAutoKick({ conn, chat, participants, participant: member })
+    assert.strictEqual(kicked.kicked, true)
+    assert.deepStrictEqual(conn.removed, [{ jid: chat, ids: [member.id], action: 'remove' }])
+    assert.strictEqual(strikes.getViolation(chat, member), null, 'strikes reset after successful kick')
+
+    const botNotAdmin = participants.map(p => p.id === conn.user.lid ? { ...p, admin: null } : p)
+    for (let i = 0; i < 3; i++) {
+      strikes.recordViolation({ groupId: chat, participants: botNotAdmin, participant: otherMember, reason: 'link', conn })
+    }
+    const noKick = await strikes.tryAutoKick({ conn, chat, participants: botNotAdmin, participant: otherMember })
+    assert.strictEqual(noKick.kicked, false)
+    assert.strictEqual(noKick.reason, 'bot_not_admin')
+    assert.strictEqual(conn.removed.length, 1, 'non-admin bot must not call remove')
+
+    fs.unlinkSync(dbFile)
+    delete process.env.GROUP_DB_PATH
+    delete require.cache[dbPath]
+    delete require.cache[strikesPath]
+  })
+
   console.log('\n=== Static compatibility checks (Tier 1) ===')
   await test('index.js wires auto-recovery, scheduler, alerts and metrics', () => {
     const src = read('index.js')
@@ -734,6 +828,28 @@ async function main() {
     const dbSrc = read('lib/group-db.js')
     assert.ok(dbSrc.includes("path.join(AUTH_ROOT, 'groups.json')"), 'group db must live on the auth volume')
     assert.ok(dbSrc.includes('migrateLegacyDb'), 'legacy data/groups.json must be migrated once')
+  })
+  await test('kick and warn commands are LID/PN-safe and anti-link feeds strikes', () => {
+    const kickSrc = read('plugins/group/admin.js')
+    assert.ok(kickSrc.includes("name: 'kick'"))
+    assert.ok(kickSrc.includes('isSenderAdmin(participants, m)'))
+    assert.ok(kickSrc.includes('findParticipant(participants'))
+    assert.ok(kickSrc.includes("'remove'"))
+    assert.ok(!kickSrc.includes("p.id.split('@')[0] === senderNumber"))
+    const warnSrc = read('plugins/group/warn.js')
+    assert.ok(warnSrc.includes("name: 'warn'"))
+    assert.ok(warnSrc.includes('isSenderAdmin(participants, m)'))
+    assert.ok(warnSrc.includes('groupStrikes.tryAutoKick'))
+    assert.ok(warnSrc.includes('groupStrikes.recordViolation'))
+    const xevoSrc = read('Xevo.js')
+    assert.ok(xevoSrc.includes('*.warn* @tag [alasan]'), 'warn must be listed in .allmenu')
+    assert.ok(xevoSrc.includes('*.kick* @tag'), 'kick must be listed in .allmenu')
+    assert.ok(xevoSrc.includes('groupStrikes.recordViolation'), 'anti-link must add strikes')
+    assert.ok(xevoSrc.includes('groupStrikes.tryAutoKick'), 'anti-link must trigger auto-kick')
+    const dbSrc = read('lib/group-db.js')
+    assert.ok(dbSrc.includes('MAX_STRIKES = 3'))
+    assert.ok(dbSrc.includes('function addStrike'))
+    assert.ok(dbSrc.includes('function resetStrike'))
   })
   await test('botlock gates member commands and is documented in the menu', () => {
     const xevoSrc = read('Xevo.js')

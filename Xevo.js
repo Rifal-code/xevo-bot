@@ -19,6 +19,7 @@ const pluginLoader = require('./lib/plugin-loader.js')
 const groupDb = require('./lib/group-db.js')
 const { isSenderAdmin, isBotAdmin } = require('./lib/group-admin.js')
 const groupAccess = require('./lib/group-access.js')
+const groupStrikes = require('./lib/group-strikes.js')
 const { maskNumber, maskText } = require('./lib/log-redact.js')
 const afk = require('./lib/afk.js')
 const gameSession = require('./lib/game-session.js')
@@ -305,22 +306,54 @@ module.exports = async (conn, m) => {
         try {
           const groupMetadata = await conn.groupMetadata(m.chat)
           const participants = groupMetadata?.participants || []
-          const senderNum = (m.sender || '').split('@')[0]
+          const senderParticipant = groupStrikes.senderParticipant(participants, m)
+          const senderNum = groupStrikes.displayNumber(senderParticipant) || (m.sender || '').split('@')[0]
 
           // Admin grup bebas kirim link. Identitas dicek lewat LID *dan* nomor
           // telepon: grup LID menulis peserta sebagai @lid sementara pesan bisa
           // membawa @s.whatsapp.net (atau sebaliknya).
           if (!isSenderAdmin(participants, m)) {
+            const violation = groupStrikes.recordViolation({
+              groupId: m.chat,
+              participants,
+              participant: senderParticipant,
+              reason: 'Anti-link: mengirim link grup',
+              conn
+            })
+            let strikeNote = ''
+            if (violation.ok) {
+              strikeNote = `\nPeringatan: ${violation.count}/${violation.max}`
+              if (violation.count >= violation.max) {
+                const kick = await groupStrikes.tryAutoKick({
+                  conn,
+                  chat: m.chat,
+                  participants,
+                  participant: senderParticipant
+                })
+                if (kick.kicked) {
+                  strikeNote = `\n\n🚪 Member mencapai *${violation.max} pelanggaran* dan telah dikeluarkan otomatis dari grup.`
+                } else if (kick.reason === 'bot_not_admin') {
+                  strikeNote += `\n⚠️ Bot belum menjadi admin, jadi member belum bisa dikeluarkan otomatis.`
+                } else if (kick.reason === 'in_flight') {
+                  strikeNote += '\n⏳ Pengeluaran member sedang diproses.'
+                } else if (kick.reason === 'status') {
+                  strikeNote += `\n❌ Gagal mengeluarkan member otomatis (status: ${kick.status}).`
+                } else if (kick.reason === 'error') {
+                  console.error('❌ [AntiLink] gagal auto-kick:', kick.error?.message || kick.error)
+                  strikeNote += '\n❌ Gagal mengeluarkan member otomatis.'
+                }
+              }
+            }
             if (isBotAdmin(participants, conn)) {
               await conn.sendMessage(m.chat, { delete: m.key })
               console.log(`🗑️ [AntiLink] link grup dihapus dari ${maskNumber(senderNum)}`)
               await conn.sendMessage(m.chat, {
-                text: `⚠️ *ANTI-LINK DETECTED*\nMaaf @${senderNum}, link grup WhatsApp dilarang di sini! Pesan Anda telah dihapus.`,
+                text: `⚠️ *ANTI-LINK DETECTED*\nMaaf @${senderNum}, link grup WhatsApp dilarang di sini! Pesan Anda telah dihapus.${strikeNote}`,
                 mentions: [m.sender]
               })
             } else {
               await conn.sendMessage(m.chat, {
-                text: `⚠️ *ANTI-LINK DETECTED*\n@${senderNum} mengirim link grup WhatsApp! Jadikan bot sebagai admin agar pesan dapat dihapus secara otomatis.`,
+                text: `⚠️ *ANTI-LINK DETECTED*\n@${senderNum} mengirim link grup WhatsApp! Jadikan bot sebagai admin agar pesan dapat dihapus secara otomatis.${strikeNote}`,
                 mentions: [m.sender]
               })
             }
@@ -563,6 +596,9 @@ module.exports = async (conn, m) => {
           '│ ⭔ *.botlock* on/off',
           '│    _Kunci akses bot untuk member_',
           '│ ⭔ *.kick* @tag   *.add* 628xxx',
+          '│ ⭔ *.warn* @tag [alasan]',
+          '│    _3x peringatan = auto kick_',
+          '│ ⭔ *.cekwarn* / *.resetwarn* @tag',
           '│ ⭔ *.promote* @tag *.demote* @tag',
           '│ ⭔ *.open*        *.close*',
           '│ ⭔ *.del* [reply pesan]',
