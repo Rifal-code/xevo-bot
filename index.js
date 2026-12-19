@@ -877,8 +877,10 @@ async function _startSession(number, options = {}) {
 
   conn.ev.on('messages.upsert', async (chatUpdate) => {
     try {
-      // Abaikan sync riwayat pesan lama / app state sync (hanya terima 'notify' realtime)
-      if (chatUpdate.type !== 'notify') return
+      // Abaikan sync riwayat pesan lama / app state sync. Pesan offline yang
+      // diantrekan server saat reconnect datang sebagai 'append' dan tetap
+      // diproses (filter umur di bawah menolak backlog lama).
+      if (chatUpdate.type !== 'notify' && chatUpdate.type !== 'append') return
 
       let batchProcessed = 0
       for (const m of chatUpdate.messages || []) {
@@ -1188,10 +1190,20 @@ function safeStreamErrorInfo(error) {
     const data = error?.data
     if (!data || typeof data !== 'object') return ''
     const clean = (value, max = 40) => String(value || '').replace(/[^\w:-]/g, '').slice(0, max)
+    // Raw WebSocket close event (428 Connection Terminated): show close code/reason.
+    if (data.closeCode !== undefined || data.closeReason !== undefined) {
+      const code = Number(data.closeCode)
+      return `ws=code:${Number.isFinite(code) ? code : '-'} reason:${clean(data.closeReason, 80) || '-'}`
+    }
     const tag = clean(data.tag)
     const code = clean(data.attrs?.code)
     const children = Array.isArray(data.content)
-      ? data.content.map(child => clean(child?.tag)).filter(Boolean).slice(0, 4)
+      ? data.content.map(child => {
+          const childTag = clean(child?.tag)
+          if (!childTag) return ''
+          const childClass = clean(child?.attrs?.class)
+          return childClass ? `${childTag}[class:${childClass}]` : childTag
+        }).filter(Boolean).slice(0, 4)
       : []
     if (!tag && !code && children.length === 0) return ''
     return `raw=tag:${tag || '-'} code:${code || '-'} child:${children.join('|') || '-'}`

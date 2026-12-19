@@ -785,6 +785,31 @@ async function main() {
     assert.ok(src.includes('MAX_SESSION_CANDIDATES = 8'), 'candidate sessions must be capped')
     assert.ok(src.includes('CLOSED_SESSIONS_MAX = 10'), 'archived sessions must stay bounded')
   })
+  await test('patch-baileys acks status stanzas and guards retry/PDO failures', () => {
+    const src = read('scripts/patch-baileys.js')
+    assert.ok(src.includes('PECADO PATCH (status-ack)'), 'missing CB:status ack patch')
+    assert.ok(src.includes('ws.on(\'CB:status\''), 'status handler must be registered')
+    assert.ok(src.includes("onUnexpectedError(error, 'handling retry request')"), 'retryMutex rejection must be caught')
+    assert.ok(src.includes('PECADO PATCH (pdo-guard)'), 'PDO failure must not abort retry receipt')
+    assert.ok(src.includes('PECADO PATCH (ws-close-info)'), 'raw ws close info must be preserved')
+    const recvPath = path.join(ROOT, 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js')
+    const socketPath = path.join(ROOT, 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'socket.js')
+    if (!fs.existsSync(recvPath)) return
+    const recvSrc = fs.readFileSync(recvPath, 'utf8')
+    assert.ok(recvSrc.includes("ws.on('CB:status'"), 'installed Baileys must ack status stanzas')
+    assert.ok(recvSrc.includes("handling retry request"), 'installed Baileys must catch retryMutex rejection')
+    assert.ok(recvSrc.includes('PECADO PATCH (pdo-guard)'), 'installed Baileys must guard PDO failure')
+    if (fs.existsSync(socketPath)) {
+      assert.ok(fs.readFileSync(socketPath, 'utf8').includes('closeCode: code'), 'installed Baileys must record ws close code')
+    }
+  })
+  await test('offline reconnect messages are processed while stale backlog stays dropped', () => {
+    const src = read('index.js')
+    assert.ok(src.includes("chatUpdate.type !== 'notify' && chatUpdate.type !== 'append'"), 'offline append messages must be accepted')
+    assert.ok(src.includes('msgTimestamp < session.connectedAt - 30'), 'stale backlog filter must stay')
+    assert.ok(src.includes('isMessageProcessed(number, msgId)'), 'dedup must stay')
+    assert.ok(src.includes('closeCode') && src.includes('childClass'), 'close diagnostics must expose ws code and stream child class')
+  })
   await test('applied libsignal patches are active and cheap', () => {
     const cryptoPath = path.join(ROOT, 'node_modules', 'libsignal', 'src', 'crypto.js')
     const cipherPath = path.join(ROOT, 'node_modules', 'libsignal', 'src', 'session_cipher.js')

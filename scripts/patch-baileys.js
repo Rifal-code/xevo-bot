@@ -91,6 +91,85 @@ const patches = [
   // the event loop for ~4.5 minutes per cycle. The message alone is enough to
   // diagnose, so build these errors with zero stack frames.
   {
+    name: 'status stanza: send ack so server does not drop stream (messages-recv.js)',
+    file: path.join(LIB, 'Socket', 'messages-recv.js'),
+    from: "    // recv a message\n    ws.on('CB:message', (node) => {\n        processNode('message', node, 'processing message', handleMessage);\n    });\n",
+    to: "    // PECADO PATCH (status-ack): some accounts receive contact statuses as a\n" +
+        "    // top-level <status> stanza. Without an ack the server ends the stream\n" +
+        "    // (stream:error ack -> 500) about 50 minutes later, on every reconnect.\n" +
+        "    ws.on('CB:status', (node) => {\n" +
+        "        sendMessageAck(node).catch(error => onUnexpectedError(error, 'acking status'));\n" +
+        "    });\n" +
+        "    // recv a message\n    ws.on('CB:message', (node) => {\n        processNode('message', node, 'processing message', handleMessage);\n    });\n",
+    already: 'PECADO PATCH (status-ack)',
+  },
+  {
+    name: 'retry request: catch unawaited retryMutex rejection (messages-recv.js)',
+    file: path.join(LIB, 'Socket', 'messages-recv.js'),
+    from: "                        retryMutex.mutex(async () => {\n" +
+        "                            if (ws.isOpen) {\n" +
+        "                                if (getBinaryNodeChild(node, 'unavailable')) {\n" +
+        "                                    return;\n" +
+        "                                }\n" +
+        "                                const encNode = getBinaryNodeChild(node, 'enc');\n" +
+        "                                await sendRetryRequest(node, !encNode);\n" +
+        "                                if (retryRequestDelayMs) {\n" +
+        "                                    await delay(retryRequestDelayMs);\n" +
+        "                                }\n" +
+        "                            }\n" +
+        "                            else {\n" +
+        "                                logger.debug({ node }, 'connection closed, ignoring retry req');\n" +
+        "                            }\n" +
+        "                        });\n",
+    to: "                        retryMutex.mutex(async () => {\n" +
+        "                            if (ws.isOpen) {\n" +
+        "                                if (getBinaryNodeChild(node, 'unavailable')) {\n" +
+        "                                    return;\n" +
+        "                                }\n" +
+        "                                const encNode = getBinaryNodeChild(node, 'enc');\n" +
+        "                                await sendRetryRequest(node, !encNode);\n" +
+        "                                if (retryRequestDelayMs) {\n" +
+        "                                    await delay(retryRequestDelayMs);\n" +
+        "                                }\n" +
+        "                            }\n" +
+        "                            else {\n" +
+        "                                logger.debug({ node }, 'connection closed, ignoring retry req');\n" +
+        "                            }\n" +
+        "                        }).catch(error => onUnexpectedError(error, 'handling retry request'));\n",
+    already: "onUnexpectedError(error, 'handling retry request')",
+  },
+  {
+    name: 'sendRetryRequest: PDO failure must not abort retry receipt (messages-recv.js)',
+    file: path.join(LIB, 'Socket', 'messages-recv.js'),
+    from: "        if (retryCount === 1) {\n" +
+        "            //request a resend via phone\n" +
+        "            const msgId = await requestPlaceholderResend(msgKey);\n" +
+        "            logger.debug(`sendRetryRequest: requested placeholder resend for message ${msgId}`);\n" +
+        "        }\n",
+    to: "        if (retryCount === 1) {\n" +
+        "            //request a resend via phone\n" +
+        "            try {\n" +
+        "                const msgId = await requestPlaceholderResend(msgKey);\n" +
+        "                logger.debug(`sendRetryRequest: requested placeholder resend for message ${msgId}`);\n" +
+        "            }\n" +
+        "            catch (error) {\n" +
+        "                // PECADO PATCH (pdo-guard): failed self-JID PDO (bad-request)\n" +
+        "                // must not abort the retry receipt below.\n" +
+        "                logger.warn({ error: error?.message || String(error), msgId }, 'sendRetryRequest: placeholder resend request failed');\n" +
+        "            }\n" +
+        "        }\n",
+    already: 'PECADO PATCH (pdo-guard)',
+  },
+  {
+    name: 'ws close: preserve raw close code/reason for 428 diagnostics (socket.js)',
+    file: path.join(LIB, 'Socket', 'socket.js'),
+    from: "    ws.on('close', () => end(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed })));\n",
+    to: "    // PECADO PATCH (ws-close-info): preserve the raw WebSocket close code/reason\n" +
+        "    // so 428 reconnect loops are diagnosable instead of a bare message.\n" +
+        "    ws.on('close', (code, reason) => end(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed, data: { closeCode: code, closeReason: reason?.toString?.() || String(reason || '') } })));\n",
+    already: 'PECADO PATCH (ws-close-info)',
+  },
+  {
     name: 'libsignal: cheap Bad MAC errors without stack capture (crypto.js)',
     file: path.join(ROOT, 'node_modules', 'libsignal', 'src', 'crypto.js'),
     from: "function verifyMAC(data, key, mac, length) {\n" +
