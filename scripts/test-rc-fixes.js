@@ -890,6 +890,95 @@ async function main() {
     assert.ok(lockSrc.includes('CACHE_TTL_MS'), 'metadata lookups must be cached')
     assert.ok(lockSrc.includes("require('./group-admin.js')"))
   })
+  await test('pclock locks private chats per contact and is documented in the menu', async () => {
+    const storeFile = path.join(os.tmpdir(), `pecado-pclock-${process.pid}-${Date.now()}.json`)
+    process.env.PRIVATE_LOCK_PATH = storeFile
+    const lockPath = require.resolve('../lib/private-lock.js')
+    const pluginPath = require.resolve('../plugins/tools/private-lock.js')
+    delete require.cache[lockPath]
+    delete require.cache[pluginPath]
+    const lock = require(lockPath)
+
+    const contactMsg = { isGroup: false, chat: '628123456789@s.whatsapp.net', sender: '628123456789@s.whatsapp.net', fromMe: false, key: {} }
+    const otherMsg = { isGroup: false, chat: '628777777777@s.whatsapp.net', sender: '628777777777@s.whatsapp.net', fromMe: false, key: {} }
+    const groupMsg = { isGroup: true, chat: '120363000000000001@g.us', sender: '628123456789@s.whatsapp.net' }
+
+    assert.strictEqual(lock.isLocked(contactMsg), false)
+    lock.lockIdentities(lock.identitiesForMessage(contactMsg))
+    assert.strictEqual(lock.isLocked(contactMsg), true)
+    assert.strictEqual(lock.isLocked(otherMsg), false)
+    assert.strictEqual(lock.isLocked(groupMsg), false, 'group chats are governed by botlock, not pclock')
+    assert.strictEqual(
+      lock.isLocked({ isGroup: false, chat: '999999999999999@lid', fromMe: false, key: { senderPn: '628123456789@s.whatsapp.net' } }),
+      true,
+      'LID-addressed DM must match the stored PN entry'
+    )
+    assert.strictEqual(
+      lock.isLocked({ isGroup: false, chat: '628123456789@s.whatsapp.net', sender: '628000000000@s.whatsapp.net', fromMe: true, key: {} }),
+      true,
+      'fromMe messages resolve the contact from the chat, not the bot account'
+    )
+
+    delete require.cache[lockPath]
+    const reloaded = require(lockPath)
+    assert.strictEqual(reloaded.isLocked(contactMsg), true, 'lock must survive restart')
+    assert.strictEqual(reloaded.listContacts().length, 1)
+
+    assert.strictEqual(reloaded.unlockIdentities(reloaded.identitiesForJids(['628123456789@s.whatsapp.net'])), true)
+    assert.strictEqual(reloaded.isLocked(contactMsg), false)
+    assert.strictEqual(reloaded.unlockIdentities(reloaded.identitiesForJids(['628123456789@s.whatsapp.net'])), false)
+
+    reloaded.setGlobal(true)
+    assert.strictEqual(reloaded.isLocked(otherMsg), true)
+    assert.strictEqual(reloaded.isLocked(groupMsg), false)
+    reloaded.setGlobal(false)
+    assert.strictEqual(reloaded.isLocked(otherMsg), false)
+
+    // Plugin behaviour: owner-only, toggles current DM, unlocks by number from a group.
+    delete require.cache[lockPath]
+    delete require.cache[pluginPath]
+    const plugin = require(pluginPath)
+    const privateLock = require(lockPath)
+    const replies = []
+    const reply = (text) => { replies.push(String(text)) }
+    const conn = { user: { id: '628000000000:5@s.whatsapp.net', lid: '555555555555555@lid' } }
+    const ownerDm = { isGroup: false, chat: contactMsg.chat, sender: '628000000000@s.whatsapp.net', fromMe: true, key: {} }
+    const ownerGroup = { isGroup: true, chat: '120363000000000001@g.us', sender: '628000000000@s.whatsapp.net', fromMe: true, key: {} }
+
+    await plugin.run({ conn, m: contactMsg, args: ['on'], reply })
+    assert.ok(replies.pop().includes('Owner Bot'), 'non-owner must be rejected')
+    assert.strictEqual(privateLock.isLocked(contactMsg), false)
+
+    await plugin.run({ conn, m: ownerDm, args: ['on'], reply })
+    assert.ok(replies.pop().includes('DIKUNCI'))
+    assert.strictEqual(privateLock.isLocked(contactMsg), true)
+
+    await plugin.run({ conn, m: ownerGroup, args: ['off', '628123456789'], reply })
+    assert.ok(replies.pop().includes('DIBUKA'))
+    assert.strictEqual(privateLock.isLocked(contactMsg), false)
+
+    await plugin.run({ conn, m: ownerGroup, args: ['all', 'on'], reply })
+    assert.ok(replies.pop().includes('KUNCI GLOBAL AKTIF'))
+    assert.strictEqual(privateLock.isGlobal(), true)
+    await plugin.run({ conn, m: ownerGroup, args: ['all', 'off'], reply })
+    assert.ok(replies.pop().includes('KUNCI GLOBAL NONAKTIF'))
+    assert.strictEqual(privateLock.isGlobal(), false)
+
+    if (fs.existsSync(storeFile)) fs.unlinkSync(storeFile)
+    delete process.env.PRIVATE_LOCK_PATH
+    delete require.cache[lockPath]
+    delete require.cache[pluginPath]
+
+    const xevoSrc = read('Xevo.js')
+    assert.ok(xevoSrc.includes("require('./lib/private-lock.js')"))
+    assert.ok(xevoSrc.includes('privateLock.isLocked(m)'), 'command dispatch must honour the private lock')
+    assert.ok(xevoSrc.includes('*.pclock* on/off'), 'pclock must be listed in .allmenu')
+    const pluginSrc = read('plugins/tools/private-lock.js')
+    assert.ok(pluginSrc.includes("name: 'pclock'"))
+    assert.ok(pluginSrc.includes('isOwnerMessage(m)'), 'only the owner may toggle the lock')
+    const libSrc = read('lib/private-lock.js')
+    assert.ok(libSrc.includes("path.join(AUTH_ROOT, 'private-lock.json')"), 'lock store must live on the auth volume')
+  })
   await test('server.js exposes runtime metrics on /healthz', () => {
     const src = read('server.js')
     assert.ok(src.includes('getRuntimeStats'))

@@ -20,6 +20,7 @@ const groupDb = require('./lib/group-db.js')
 const { isSenderAdmin, isBotAdmin } = require('./lib/group-admin.js')
 const groupAccess = require('./lib/group-access.js')
 const groupStrikes = require('./lib/group-strikes.js')
+const privateLock = require('./lib/private-lock.js')
 const { maskNumber, maskText } = require('./lib/log-redact.js')
 const afk = require('./lib/afk.js')
 const gameSession = require('./lib/game-session.js')
@@ -73,6 +74,17 @@ function logMemberLockBlocked(chat, sender) {
   if (memberLockLogAt.size > 200) memberLockLogAt.clear()
   memberLockLogAt.set(chat, now)
   console.log(`🔒 [MemberLock] perintah dari ${maskNumber(sender)} diabaikan (member)`)
+}
+
+// `.pclock on` membungkam bot di chat pribadi kontak tertentu; log pertama per
+// kontak per menit saja.
+const privateLockLogAt = new Map()
+function logPrivateLockBlocked(chat) {
+  const now = Date.now()
+  if (now - (privateLockLogAt.get(chat) || 0) < 60_000) return
+  if (privateLockLogAt.size > 200) privateLockLogAt.clear()
+  privateLockLogAt.set(chat, now)
+  console.log(`🔒 [PrivateLock] pesan dari ${maskNumber(chat)} diabaikan (chat pribadi terkunci)`)
 }
 
 function getNumber(jid = '') {
@@ -298,6 +310,14 @@ module.exports = async (conn, m) => {
     const { body, isButtonResponse } = extractCommandFromMessage(m)
     if (!body) return
     m.text = body
+
+    // Mode chat pribadi: kontak yang dikunci lewat `.pclock on` tidak mendapat
+    // respons apa pun. Owner bot dan akun bot sendiri tetap dilayani agar kunci
+    // bisa dibuka dari chat yang sama.
+    if (!m.isGroup && privateLock.isLocked(m) && !m.fromMe && !groupAccess.isOwnerMessage(m)) {
+      logPrivateLockBlocked(m.chat)
+      return
+    }
 
     // Cek proteksi Anti-Link di grup
     if (m.isGroup && groupDb.isAntilinkEnabled(m.chat)) {
@@ -614,6 +634,8 @@ module.exports = async (conn, m) => {
           '│',
           '├─「 *SYSTEM & INFO* 」',
           '│ ⭔ *.menu*    *.ping*    *.owner*',
+          '│ ⭔ *.pclock* on/off [nomor]',
+          '│    _Kunci bot di chat pribadi (owner)_',
           '│',
           '╰────────────────────',
           '',
