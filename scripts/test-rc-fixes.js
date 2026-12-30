@@ -485,7 +485,7 @@ async function main() {
     assert.strictEqual(store.has('6282', 'legacy-id-1'), true)
   })
 
-  console.log('\n=== LID/PN media addressing (6.7.24 media fan-out) ===')
+  console.log('\n=== LID/PN delivery addressing (6.7.24 fan-out) ===')
   const lidMap = require('../lib/lid-map.js')
 
   await test('LID<->PN pairs are remembered in both directions', () => {
@@ -535,7 +535,7 @@ async function main() {
     lidMap.reset()
   })
 
-  await test('media is never re-addressed to the bot own number', () => {
+  await test('messages are never re-addressed to the bot own number', () => {
     lidMap.reset()
     lidMap.remember('777777777777777@lid', '6281901821027@s.whatsapp.net')
     const blocked = lidMap.resolveSendTarget(
@@ -555,7 +555,7 @@ async function main() {
     lidMap.reset()
   })
 
-  await test('media is re-addressed, text and groups are untouched', () => {
+  await test('LID 1:1 replies (text + media) go to the contact PN JID; groups and protocol payloads stay put', () => {
     lidMap.reset()
     lidMap.remember('444444444444444@lid', '628444444444@s.whatsapp.net')
 
@@ -564,12 +564,50 @@ async function main() {
     assert.strictEqual(audio.jid, '628444444444@s.whatsapp.net')
     assert.strictEqual(audio.media, 'audio')
 
-    assert.strictEqual(lidMap.resolveSendTarget('444444444444444@lid', { text: 'halo' }).switched, false)
-    assert.strictEqual(lidMap.resolveSendTarget('444444444444444@lid', { audio: true }).switched, false)
+    // Regresi centang 1: balasan teks ke chat @lid juga harus lewat PN.
+    const text = lidMap.resolveSendTarget('444444444444444@lid', { text: 'halo' })
+    assert.strictEqual(text.switched, true)
+    assert.strictEqual(text.jid, '628444444444@s.whatsapp.net')
+    assert.strictEqual(text.kind, 'pn')
+
+    const image = lidMap.resolveSendTarget('444444444444444@lid', { image: Buffer.from('x'), caption: 'a' })
+    assert.strictEqual(image.switched, true)
+    assert.strictEqual(image.jid, '628444444444@s.whatsapp.net')
+
+    // PN chats tidak pernah dipindah ke LID (namespace PN yang andal).
+    assert.strictEqual(lidMap.resolveSendTarget('628444444444@s.whatsapp.net', { text: 'x' }).switched, false)
+    assert.strictEqual(lidMap.resolveSendTarget('628444444444@s.whatsapp.net', { audio: Buffer.from('x') }).switched, false)
+    assert.strictEqual(lidMap.resolveSendTarget('628666666666@s.whatsapp.net', { text: 'x' }).switched, false)
+
+    // Protocol payload membawa key pesan asli; jangan dialamatkan ulang.
+    assert.strictEqual(lidMap.resolveSendTarget('444444444444444@lid', { delete: { id: 'x' } }).switched, false)
+    assert.strictEqual(lidMap.resolveSendTarget('444444444444444@lid', { react: { text: '👍', key: { id: 'x' } } }).switched, false)
+
     assert.strictEqual(lidMap.resolveSendTarget('120363000000000000@g.us', { video: Buffer.from('x') }).switched, false)
     assert.strictEqual(lidMap.resolveSendTarget('status@broadcast', { image: Buffer.from('x') }).switched, false)
     assert.strictEqual(lidMap.resolveSendTarget('555555555555555@lid', { document: Buffer.from('x') }).switched, false, 'unknown LID must keep original target')
-    assert.strictEqual(lidMap.resolveSendTarget('628666666666@s.whatsapp.net', { text: 'x' }).switched, false)
+
+    // relayMessage (mini-app/rich reply) memakai resolver yang sama.
+    const relay = lidMap.resolveChatTarget('444444444444444@lid', '6281901821027@s.whatsapp.net')
+    assert.strictEqual(relay.switched, true)
+    assert.strictEqual(relay.jid, '628444444444@s.whatsapp.net')
+    assert.strictEqual(lidMap.resolveChatTarget('444444444444444@lid', '628444444444@s.whatsapp.net').blockedSelf, true)
+    lidMap.reset()
+  })
+
+  await test('self identities (PN + LID) are never used as a re-addressed target', () => {
+    lidMap.reset()
+    lidMap.remember('888888888888888@lid', '6281901821027@s.whatsapp.net')
+    lidMap.remember('999999999999999@lid', '6281901821027@s.whatsapp.net')
+    const selfJids = ['6281901821027:22@s.whatsapp.net', '999999999999999:22@lid']
+    const res = lidMap.resolveSendTarget('888888888888888@lid', { text: 'x' }, selfJids)
+    assert.strictEqual(res.switched, false)
+    assert.strictEqual(res.blockedSelf, true)
+    // target is our own LID: also blocked, never bounced to our PN
+    const own = lidMap.resolveSendTarget('999999999999999@lid', { text: 'x' }, selfJids)
+    assert.strictEqual(own.switched, false)
+    assert.strictEqual(own.blockedSelf, true)
+    lidMap.reset()
   })
 
   await test('LID cache stays bounded', () => {
@@ -826,15 +864,20 @@ async function main() {
     assert.strictEqual(err.message, 'Bad MAC')
     assert.ok(String(err.stack).length < 40, 'Bad MAC must not materialize a stack')
   })
-  await test('media send path watches ack errors and LID/PN fallback', () => {
+  await test('send path re-addresses LID text/media/relay and watches ack errors', () => {
     const indexSrc = read('index.js')
     assert.ok(indexSrc.includes("require('./lib/lid-map.js')"), 'index.js must load the LID map')
-    assert.ok(indexSrc.includes('resolveSendTarget'), 'sendMessage hook must re-address media')
+    assert.ok(indexSrc.includes('resolveSendTarget'), 'sendMessage hook must resolve the delivery namespace')
+    assert.ok(indexSrc.includes('resolveChatTarget'), 'relayMessage hook must resolve the delivery namespace')
+    assert.ok(indexSrc.includes('selfJids'), 'self PN and LID must both be blocked as targets')
     assert.ok(indexSrc.includes('withoutCrossNamespaceQuote'), 'cross-namespace quotes must be dropped')
     assert.ok(indexSrc.includes('transientSendError'), 'closed-socket sends must retry once')
+    assert.ok(indexSrc.includes("conn.ev.on('chats.phoneNumberShare'"), 'phone-number share events should teach LID<->PN')
     assert.ok(indexSrc.includes("conn.ev.on('messages.update'"), 'ack errors must be observable')
     assert.ok(indexSrc.includes('[Send]'), 're-addressing must be logged (masked)')
     assert.ok(indexSrc.includes('stripAudioAdReply'), 'audio must not ship a thumbnail-less externalAdReply')
+    const lidSrc = read('lib/lid-map.js')
+    assert.ok(lidSrc.includes('isProtocolContent'), 'protocol payloads must not be re-addressed')
     const msgSrc = read('lib/msg.js')
     assert.ok(msgSrc.includes('lidMap.rememberKey'), 'inbound stanzas must teach LID<->PN')
     assert.ok(!msgSrc.includes('LID_PN_CACHE_MAX'), 'ad-hoc LID map must live in lid-map.js')

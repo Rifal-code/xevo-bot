@@ -875,11 +875,13 @@ async function _startSession(number, options = {}) {
 
   // Hook sendMessage:
   // 1. Simpan pesan yang dikirim bot untuk permintaan retry E2EE WhatsApp HP.
-  // 2. Media 1:1 ke chat LID/PN dicoba di namespace satunya (lib/lid-map.js):
-  //    Baileys 6.7.24 bisa menerima chat LID tapi media ke namespace yang salah
-  //    hanya terkirim ke device bot sendiri (centang 1, penerima tidak dapat).
+  // 2. Chat pribadi yang dialamatkan via LID (@lid) dikirim ulang ke JID PN
+  //    kontak (lib/lid-map.js): di Baileys 6.7.24 kirim ke @lid bisa diterima
+  //    server hanya untuk device bot sendiri, jadi balasan teks/media cuma
+  //    centang 1 dan tidak pernah sampai ke penerima.
   // 3. Retry sekali saat socket putus di tengah upload/kirim.
   const originalSendMessage = conn.sendMessage.bind(conn)
+  const selfJids = () => [conn.user?.id, conn.user?.lid, `${number}@s.whatsapp.net`].filter(Boolean)
   const transientSendError = (err) =>
     /connection closed|connection terminated|stream errored|socket (?:is )?closed|timed out|ECONNRESET|EPIPE|not open/i
       .test(String(err?.message || err))
@@ -920,24 +922,25 @@ async function _startSession(number, options = {}) {
   }
 
   conn.sendMessage = async (jid, content, options) => {
-    const target = lidMap.resolveSendTarget(jid, content, `${number}@s.whatsapp.net`)
+    const target = lidMap.resolveSendTarget(jid, content, selfJids())
+    const targetLabel = target.media || 'pesan'
     if (target.media === 'audio') content = stripAudioAdReply(content)
     if (target.blockedSelf) {
-      console.log(`📤 [Send] ${target.media} ${lidMap.jidKind(jid)}->${target.kind} dilewati (nomor bot sendiri) (${maskNumber(number)})`)
+      console.log(`📤 [Send] ${targetLabel} ${lidMap.jidKind(jid)}->${target.kind} dilewati (nomor bot sendiri) (${maskNumber(number)})`)
     }
     let res
     if (!target.switched) {
       res = await sendOnce(jid, content, options)
     } else {
       const switchedOptions = withoutCrossNamespaceQuote(options, target.jid)
-      console.log(`📤 [Send] ${target.media} ${lidMap.jidKind(jid)}->${target.kind}${switchedOptions !== options ? ' (quote dilepas)' : ''} (${maskNumber(number)})`)
+      console.log(`📤 [Send] ${targetLabel} ${lidMap.jidKind(jid)}->${target.kind}${switchedOptions !== options ? ' (quote dilepas)' : ''} (${maskNumber(number)})`)
       try {
         res = await sendOnce(target.jid, content, switchedOptions)
       } catch (err) {
-        // Alternate namespace refused: never lose the media, retry the chat as
-        // addressed by WhatsApp (the pre-fix behaviour).
+        // Alternate namespace refused: never lose the message, retry the chat
+        // as addressed by WhatsApp (the pre-fix behaviour).
         res = await sendOnce(jid, content, options)
-        console.warn(`⚠️ [Send] ${target.media} fallback ke ${lidMap.jidKind(jid)}: ${maskText(err?.message || err)} (${maskNumber(number)})`)
+        console.warn(`⚠️ [Send] ${targetLabel} fallback ke ${lidMap.jidKind(jid)}: ${maskText(err?.message || err)} (${maskNumber(number)})`)
       }
     }
     if (res?.key?.id) {
@@ -946,6 +949,29 @@ async function _startSession(number, options = {}) {
     }
     return res
   }
+
+  // relayMessage dipakai pesan rich/mini-app (Xevo.js) dan sticker bersuara:
+  // alamat LID yang sama juga harus dipetakan ke PN agar sampai ke penerima.
+  if (typeof conn.relayMessage === 'function') {
+    const originalRelayMessage = conn.relayMessage.bind(conn)
+    conn.relayMessage = async (jid, message, options) => {
+      const target = lidMap.resolveChatTarget(jid, selfJids())
+      if (target.switched) {
+        console.log(`📤 [Relay] ${lidMap.jidKind(jid)}->${target.kind} (${maskNumber(number)})`)
+        try {
+          return await originalRelayMessage(target.jid, message, options)
+        } catch (err) {
+          console.warn(`⚠️ [Relay] fallback ke ${lidMap.jidKind(jid)}: ${maskText(err?.message || err)} (${maskNumber(number)})`)
+        }
+      }
+      return originalRelayMessage(jid, message, options)
+    }
+  }
+
+  // Pelajari pasangan LID<->PN saat kontak membagikan nomornya.
+  conn.ev.on('chats.phoneNumberShare', (info) => {
+    try { lidMap.remember(info?.lid, info?.jid) } catch { }
+  })
 
   // Delivery diagnostics: surface ack errors (bad MAC / waiting-for-message)
   // for messages the bot just sent. Baileys' logger is silent and these were
