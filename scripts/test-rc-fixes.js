@@ -986,6 +986,679 @@ async function main() {
     assert.ok(src.includes('reconnect:'))
   })
 
+  console.log('\n=== Saweria donatur & badge ===')
+  const crypto = require('crypto')
+  const TEST_SAWERIA_KEY = 'saweria-stream-key-test'
+  const saweriaStore = path.join(os.tmpdir(), `pecado-saweria-${process.pid}-${Date.now()}.json`)
+  process.env.SAWERIA_DB_PATH = saweriaStore
+  const saweriaPath = require.resolve('../lib/saweria.js')
+  const donorBadgePath = require.resolve('../lib/donor-badge.js')
+  const donasiPluginPath = require.resolve('../plugins/tools/donasi.js')
+  const saweriaPluginPath = require.resolve('../plugins/tools/saweria.js')
+  for (const p of [saweriaPath, donorBadgePath, donasiPluginPath, saweriaPluginPath]) delete require.cache[p]
+  const donorBadge = require(donorBadgePath)
+  const saweria = require(saweriaPath)
+  const donasiPlugins = require(donasiPluginPath)
+  const donasiPlugin = donasiPlugins.find(p => p.name === 'donasi')
+  const profilPlugin = donasiPlugins.find(p => p.name === 'profil')
+  const topDonaturPlugin = donasiPlugins.find(p => p.name === 'topdonatur')
+  const saweriaAdmin = require(saweriaPluginPath)
+
+  const sent = []
+  const ownerNotes = []
+  let transportFail = false
+
+  function resetTransport() {
+    sent.length = 0
+    ownerNotes.length = 0
+    transportFail = false
+    saweria.setTransport({
+      send: async (target, text) => {
+        if (transportFail) return { ok: false, error: 'simulasi gagal' }
+        sent.push({ target, text })
+        return { ok: true }
+      },
+      notifyOwner: async (text) => {
+        ownerNotes.push(String(text))
+        return { ok: true }
+      },
+      retryDelaysMs: []
+    })
+  }
+
+  function resetSaweriaStore() {
+    try {
+      if (fs.existsSync(saweriaStore)) fs.unlinkSync(saweriaStore)
+    } catch { }
+    resetTransport()
+    saweria.getSummary()
+    // Tes memakai store bersih tanpa target default dari config.json.
+    saweria.updateSettings({
+      link: saweria.defaultLink(),
+      announce: true,
+      announcerNumber: '',
+      announceTargets: []
+    })
+  }
+
+  const dmMessage = (number, extra = {}) => Object.assign({
+    isGroup: false,
+    chat: `${number}@s.whatsapp.net`,
+    sender: `${number}@s.whatsapp.net`,
+    fromMe: false,
+    pushName: 'Pengguna',
+    key: {
+      remoteJid: `${number}@s.whatsapp.net`,
+      senderPn: `${number}@s.whatsapp.net`
+    }
+  }, extra)
+
+  const createDonor = (number) => {
+    const msg = dmMessage(number)
+    const donor = saweria.resolveDonor(msg, { create: true })
+    return { msg, ...donor }
+  }
+
+  const postDonation = (opts = {}) => {
+    const now = opts.now || Date.now()
+    const payload = {
+      version: 'v1.0',
+      id: opts.id || `tx-${crypto.randomBytes(4).toString('hex')}`,
+      type: opts.type || 'donation',
+      amount_raw: opts.amount,
+      donator_name: opts.name || '',
+      donator_email: opts.email || '',
+      message: opts.message || '',
+      created_at: new Date(now).toISOString()
+    }
+    const signature = opts.signature || saweria.computeSignature(TEST_SAWERIA_KEY, payload)
+    const result = saweria.handleWebhook({
+      rawBody: opts.rawBody || JSON.stringify(payload),
+      signature,
+      streamKey: opts.streamKey === undefined ? TEST_SAWERIA_KEY : opts.streamKey,
+      now
+    })
+    return { payload, ...result }
+  }
+
+  const runPlugin = async (plugin, m, args = []) => {
+    const replies = []
+    await plugin.run({
+      conn: {},
+      m,
+      args,
+      text: args.join(' '),
+      reply: async (text) => { replies.push(String(text)) }
+    })
+    return replies.join('\n')
+  }
+
+  resetTransport()
+
+  await test('Saweria: default settings mengikuti config.json', () => {
+    const appCfg = JSON.parse(read('config.json'))
+    const defaults = saweria.getSettings()
+    assert.strictEqual(defaults.link, appCfg.supportUrl)
+    assert.strictEqual(defaults.announcerNumber, saweria.normalizeNumber(appCfg.saweriaAnnouncerNumber || ''))
+    if (appCfg.saweriaChannelJid) {
+      const target = defaults.announceTargets.find(t => t.type === 'channel' && t.jid === appCfg.saweriaChannelJid)
+      assert.ok(target, 'channel default dari config harus terdaftar')
+      assert.strictEqual(target.session, saweria.normalizeNumber(appCfg.saweriaAnnouncerNumber))
+    }
+  })
+
+  await test('Saweria: header badge, sultan, anti-dobel & sanitizer', () => {
+    assert.strictEqual(donorBadge.HEADER_RULE.length, 20)
+    const emas = saweria.TIERS.find(t => t.id === 'emas')
+    const header = donorBadge.replyHeader({ tier: emas, sultan: true })
+    assert.strictEqual(header, '✦ 🥇 *DONATUR EMAS* ✦\n✨ *SULTAN*\n────────────────────')
+    const once = donorBadge.decorateReply('Halo', { tier: emas, sultan: false })
+    assert.ok(once.startsWith('✦ 🥇 *DONATUR EMAS* ✦\n────────────────────\nHalo'))
+    assert.strictEqual(donorBadge.decorateReply(once, { tier: emas, sultan: false }), once, 'header tidak boleh dobel')
+    assert.strictEqual(donorBadge.decorateReply('Halo', null), 'Halo')
+    assert.strictEqual(donorBadge.decorateReply('Halo', { tier: null, sultan: false }), 'Halo')
+    assert.strictEqual(
+      donorBadge.decorateReply('Halo', { tier: null, sultan: true }),
+      '✨ *SULTAN*\n────────────────────\nHalo'
+    )
+    assert.strictEqual(donorBadge.sanitizeText(' *Budi*\n_Anak_ ~x~ `y`\u200B\u0007 ', 32), 'Budi Anak x y')
+    assert.strictEqual(donorBadge.sanitizeText('x'.repeat(200), 32).length, 32)
+    assert.strictEqual(donorBadge.sanitizeText('a'.repeat(500), 160).length, 160)
+    assert.strictEqual(donorBadge.sanitizeText(null), '')
+    assert.strictEqual(donorBadge.formatRupiah(1250000), 'Rp1.250.000')
+    assert.strictEqual(donorBadge.formatRupiah(9999), 'Rp9.999')
+  })
+
+  await test('Saweria: HMAC valid/invalid/tampered, payload guard & dedupe id', async () => {
+    resetSaweriaStore()
+    const base = {
+      version: 'v1.0',
+      id: 'hmac-base',
+      type: 'donation',
+      amount_raw: 15000,
+      donator_name: 'Budi',
+      donator_email: 'budi@mail.com',
+      message: 'halo',
+      created_at: new Date().toISOString()
+    }
+    const sig = saweria.computeSignature(TEST_SAWERIA_KEY, base)
+    assert.strictEqual(saweria.verifySignature(TEST_SAWERIA_KEY, base, sig), true)
+    assert.strictEqual(saweria.verifySignature(TEST_SAWERIA_KEY, base, `sha256=${sig}`), true)
+    assert.strictEqual(saweria.verifySignature(TEST_SAWERIA_KEY, base, 'deadbeef'), false)
+    assert.strictEqual(saweria.verifySignature('kunci-salah', base, sig), false)
+    assert.strictEqual(
+      saweria.verifySignature(TEST_SAWERIA_KEY, { ...base, amount_raw: 999999 }, sig),
+      false,
+      'payload yang diubah harus ditolak'
+    )
+
+    assert.strictEqual(postDonation({ id: 'hmac-bad', amount: 10000, signature: 'bad' }).status, 401)
+    assert.strictEqual(postDonation({ id: 'hmac-nokey', amount: 10000, streamKey: '' }).status, 503)
+    assert.strictEqual(postDonation({ rawBody: '{bukan json', signature: sig }).status, 400)
+    assert.strictEqual(postDonation({ id: 'hmac-bad-amount', amount: -5 }).status, 400)
+    const ignored = postDonation({ id: 'hmac-ignored', type: 'subscription', amount: 1000 })
+    assert.strictEqual(ignored.status, 200)
+    assert.strictEqual(ignored.body.ignored, true)
+    const huge = 'x'.repeat(saweria.WEBHOOK_MAX_BODY + 1)
+    assert.strictEqual(postDonation({ rawBody: huge, signature: sig }).status, 413)
+
+    const valid = postDonation({ id: 'hmac-valid-1', amount: 15000, name: 'Hmac', message: 'halo' })
+    assert.strictEqual(valid.status, 200)
+    assert.deepStrictEqual(valid.body, { ok: true })
+    const duplicate = postDonation({ id: 'hmac-valid-1', amount: 15000, name: 'Hmac', message: 'halo' })
+    assert.strictEqual(duplicate.status, 200)
+    assert.strictEqual(duplicate.body.duplicate, true)
+    await saweria.flushProcessing()
+    const tx = saweria.findTx(JSON.parse(fs.readFileSync(saweriaStore, 'utf8')), 'hmac-valid-1')
+    assert.ok(tx, 'transaksi valid harus tercatat')
+  })
+
+  await test('Saweria: tautan kode (case-insensitive), gifting, email hash & anti-plaintext', async () => {
+    resetSaweriaStore()
+    const budi = createDonor('628111111111')
+    assert.ok(/^DON-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/.test(budi.user.code), 'format kode unik')
+    const store = JSON.parse(fs.readFileSync(saweriaStore, 'utf8'))
+    assert.strictEqual(store.codeIndex[budi.user.code], budi.key)
+
+    const first = postDonation({
+      id: 'code-1',
+      amount: 50000,
+      name: 'Budi',
+      email: 'budi@mail.com',
+      message: `sawer ${budi.user.code.toLowerCase().replace('-', ' ')} semangat`,
+      now: Date.parse('2026-12-01T05:00:00Z')
+    })
+    assert.strictEqual(first.status, 200)
+    await saweria.flushProcessing()
+    let donor = saweria.resolveDonor(budi.msg)
+    assert.strictEqual(donor.user.total, 50000)
+    assert.strictEqual(donor.badge.tier.label, 'PATRON')
+    assert.strictEqual(donor.badge.sultan, false)
+    const tx1 = saweria.findTx(JSON.parse(fs.readFileSync(saweriaStore, 'utf8')), 'code-1')
+    assert.strictEqual(tx1.status, 'matched')
+    assert.strictEqual(tx1.matchedBy, 'code')
+    assert.strictEqual(tx1.announced, true)
+    assert.ok(ownerNotes.some(t => t.includes('DONASI COCOK') && t.includes('Kode')))
+
+    // Gifting: donasi memakai kode milik Budi masuk ke Budi walau nama donatur berbeda.
+    postDonation({
+      id: 'code-gift-1',
+      amount: 10000,
+      name: 'Teman',
+      message: `buat ${budi.user.code}`,
+      now: Date.parse('2026-12-02T05:00:00Z')
+    })
+    await saweria.flushProcessing()
+    donor = saweria.resolveDonor(budi.msg)
+    assert.strictEqual(donor.user.total, 60000, 'gifting kode menambah total pemilik kode')
+    assert.strictEqual(donor.badge.tier.label, 'PATRON')
+
+    // Email: di-hash SHA-256, masked di kartu, tidak pernah plaintext di file.
+    const siti = createDonor('628222222222')
+    const linked = saweria.linkDonationEmail(siti.msg, 'Siti@Mail.com')
+    assert.strictEqual(linked.ok, true)
+    assert.strictEqual(linked.emailMask, 's***@mail.com')
+    const clash = saweria.linkDonationEmail(budi.msg, 'siti@mail.com')
+    assert.strictEqual(clash.ok, false, 'email tidak boleh tertaut ke dua user')
+    postDonation({
+      id: 'email-1',
+      amount: 10000,
+      name: 'Siti',
+      email: 'siti@mail.com',
+      message: 'tanpa kode',
+      now: Date.parse('2026-12-03T05:00:00Z')
+    })
+    await saweria.flushProcessing()
+    const sitiDonor = saweria.resolveDonor(siti.msg)
+    assert.strictEqual(sitiDonor.user.total, 10000)
+    assert.strictEqual(sitiDonor.badge.tier.label, 'SUPPORTER')
+    assert.strictEqual(sitiDonor.user.emailMask, 's***@mail.com')
+    assert.ok(!fs.readFileSync(saweriaStore, 'utf8').toLowerCase().includes('siti@mail.com'), 'email plaintext tidak boleh tersimpan')
+    const tx2 = saweria.findTx(JSON.parse(fs.readFileSync(saweriaStore, 'utf8')), 'email-1')
+    assert.strictEqual(tx2.matchedBy, 'email')
+    assert.strictEqual(saweria.clearDonationEmail(siti.msg).ok, true)
+    assert.strictEqual(saweria.resolveDonor(siti.msg).user.emailMask, '')
+  })
+
+  await test('Saweria: pending -> klaim manual, pengumuman target, retry fallback & dedupe', async () => {
+    resetSaweriaStore()
+    const added = saweria.addAnnounceTarget({ type: 'channel', jid: '120363000000000001@newsletter', session: '628000000000' })
+    assert.strictEqual(added.ok, true)
+    postDonation({
+      id: 'pending-1',
+      amount: 20000,
+      name: 'Pending Guy',
+      email: 'pending@mail.com',
+      message: 'semangat',
+      now: Date.parse('2026-12-04T05:00:00Z')
+    })
+    await saweria.flushProcessing()
+    const pending = saweria.getPendingTransactions()
+    assert.strictEqual(pending.length, 1)
+    assert.strictEqual(pending[0].shortId.length, 8)
+    assert.strictEqual(pending[0].announced, false)
+    assert.ok(ownerNotes.some(t => t.includes('BELUM TERHUBUNG') && t.includes(pending[0].shortId)))
+    assert.strictEqual(ownerNotes.some(t => t.includes('628333333333')), false)
+
+    const claim = saweria.claimTransaction('pending-1', '628333333333')
+    assert.strictEqual(claim.ok, true)
+    await saweria.flushProcessing()
+    const claimedUser = saweria.resolveDonor(dmMessage('628333333333'))
+    assert.strictEqual(claimedUser.user.total, 20000)
+    assert.strictEqual(claimedUser.badge.tier.id, 'supporter')
+    const tx = saweria.findTx(JSON.parse(fs.readFileSync(saweriaStore, 'utf8')), 'pending-1')
+    assert.strictEqual(tx.status, 'claimed')
+    assert.strictEqual(tx.matchedBy, 'manual')
+    assert.strictEqual(tx.announced, true)
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(sent[0].target.jid, '120363000000000001@newsletter')
+    assert.ok(sent[0].text.includes('💸 *DONASI MASUK!*'))
+    assert.ok(sent[0].text.includes('TOP 5 DONATUR'))
+    assert.ok(sent[0].text.includes('Total terkumpul: Rp20.000'))
+    assert.ok(sent[0].text.includes('Pending Guy'))
+    assert.ok(ownerNotes.some(t => t.includes('DONASI COCOK') && t.includes('Klaim manual')))
+    assert.strictEqual(ownerNotes.some(t => t.includes('628333333333')), false, 'nomor owner notice harus ter-mask')
+    assert.strictEqual(saweria.claimTransaction('pending-1', '628333333333').ok, false)
+
+    const dup = postDonation({ id: 'pending-1', amount: 20000, name: 'Pending Guy', message: 'semangat' })
+    assert.strictEqual(dup.status, 200)
+    assert.strictEqual(dup.body.duplicate, true)
+    await saweria.flushProcessing()
+    assert.strictEqual(saweria.resolveDonor(dmMessage('628333333333')).user.total, 20000, 'duplikat tidak boleh menambah saldo')
+    assert.strictEqual(sent.length, 1)
+
+    // Semua target gagal -> fallback ke DM owner dengan pesan pengumuman.
+    resetSaweriaStore()
+    saweria.addAnnounceTarget({ type: 'channel', jid: '120363000000000009@newsletter' })
+    const fallbackDonor = createDonor('628444555666')
+    transportFail = true
+    postDonation({ id: 'fail-1', amount: 10000, name: 'Fallback', message: fallbackDonor.user.code })
+    await saweria.flushProcessing()
+    assert.ok(ownerNotes.some(t => t.includes('Pengumuman donasi gagal terkirim') && t.includes('DONASI MASUK')))
+    const failTx = saweria.findTx(JSON.parse(fs.readFileSync(saweriaStore, 'utf8')), 'fail-1')
+    assert.strictEqual(failTx.announced, true)
+    resetTransport()
+  })
+
+  await test('Saweria: batas tier kumulatif (maks Rp100rb), Sultan permanen & prioritas Emas', async () => {
+    resetSaweriaStore()
+    const cases = [
+      [9999, null], [10000, 'supporter'], [49999, 'supporter'],
+      [50000, 'patron'], [99999, 'patron'],
+      [100000, 'emas'], [249999, 'emas'],
+      [500000, 'emas']
+    ]
+    for (const [total, expected] of cases) {
+      const tier = saweria.tierForTotal(total)
+      assert.strictEqual(tier ? tier.id : null, expected, `tier total ${total}`)
+    }
+    assert.strictEqual(saweria.TIERS.length, 3, 'tier maksimal Donatur Emas (Rp100.000)')
+    assert.strictEqual(saweria.TIERS[saweria.TIERS.length - 1].min, 100000)
+
+    const kumulatif = createDonor('628444444444')
+    for (const [i, amount] of [9999, 1, 40000, 50000, 150000, 250000].entries()) {
+      postDonation({ id: `kumulatif-${i}`, amount, name: 'Kumulatif', message: `kode ${kumulatif.user.code}`, now: Date.parse('2026-12-05T05:00:00Z') + i * 1000 })
+    }
+    await saweria.flushProcessing()
+    const kumulatifDonor = saweria.resolveDonor(kumulatif.msg)
+    assert.strictEqual(kumulatifDonor.user.total, 500000)
+    assert.strictEqual(kumulatifDonor.badge.tier.id, 'emas')
+    assert.strictEqual(kumulatifDonor.badge.sultan, true, 'donasi tunggal 150rb/250rb memicu Sultan')
+
+    // Sultan hanya dari satu donasi >= Rp100.000, bukan akumulasi.
+    const bukanSultan = createDonor('628555555555')
+    postDonation({ id: 'non-sultan-1', amount: 99999, name: 'Non Sultan', message: bukanSultan.user.code })
+    await saweria.flushProcessing()
+    assert.strictEqual(saweria.resolveDonor(bukanSultan.msg).badge.sultan, false)
+    postDonation({ id: 'non-sultan-2', amount: 50000, name: 'Non Sultan', message: bukanSultan.user.code })
+    await saweria.flushProcessing()
+    let nonSultan = saweria.resolveDonor(bukanSultan.msg)
+    assert.strictEqual(nonSultan.user.total, 149999)
+    assert.strictEqual(nonSultan.badge.tier.id, 'emas')
+    assert.strictEqual(nonSultan.badge.sultan, false, 'akumulasi bukan donasi tunggal')
+
+    const sultanUser = createDonor('628666666666')
+    postDonation({ id: 'sultan-1', amount: 100000, name: 'Sultan', message: sultanUser.user.code })
+    await saweria.flushProcessing()
+    let sultanDonor = saweria.resolveDonor(sultanUser.msg)
+    assert.strictEqual(sultanDonor.badge.tier.id, 'emas')
+    assert.strictEqual(sultanDonor.badge.sultan, true)
+    postDonation({ id: 'sultan-2', amount: 10000, name: 'Sultan', message: sultanUser.user.code })
+    await saweria.flushProcessing()
+    sultanDonor = saweria.resolveDonor(sultanUser.msg)
+    assert.strictEqual(sultanDonor.user.total, 110000)
+    assert.strictEqual(sultanDonor.badge.sultan, true, 'Sultan harus permanen')
+    assert.strictEqual(saweria.effectiveBadge({ total: 0, sultan: true }).sultan, true)
+
+    const emasUser = createDonor('628777777777')
+    assert.strictEqual(saweria.isPriorityMessage(emasUser.msg), false)
+    postDonation({ id: 'prio-1', amount: 100000, name: 'Emas', message: emasUser.user.code })
+    await saweria.flushProcessing()
+    assert.strictEqual(saweria.isPriorityMessage(emasUser.msg), true, 'Donatur Emas harus dapat prioritas antrean')
+    const supporter = createDonor('628888888888')
+    postDonation({ id: 'prio-2', amount: 10000, name: 'Supporter', message: supporter.user.code })
+    await saweria.flushProcessing()
+    assert.strictEqual(saweria.isPriorityMessage(supporter.msg), false)
+  })
+
+  await test('Saweria: leaderboard urutan, seri, bulanan Asia/Jakarta & format', async () => {
+    resetSaweriaStore()
+    const andi = createDonor('628111000001')
+    const siti = createDonor('628111000002')
+    const rudi = createDonor('628111000003')
+    const dec10 = Date.parse('2026-12-10T10:00:00Z')
+    const dec11 = Date.parse('2026-12-11T10:00:00Z')
+    const dec12 = Date.parse('2026-12-12T10:00:00Z')
+    const jan5 = Date.parse('2027-01-05T10:00:00Z')
+    postDonation({ id: 'lb-a', amount: 100000, name: 'Andi', message: andi.user.code, now: dec10 })
+    postDonation({ id: 'lb-s', amount: 100000, name: 'Siti', message: siti.user.code, now: dec11 })
+    postDonation({ id: 'lb-r1', amount: 50000, name: 'Rudi', message: rudi.user.code, now: dec12 })
+    postDonation({ id: 'lb-r2', amount: 50000, name: 'Rudi', message: rudi.user.code, now: jan5 })
+    await saweria.flushProcessing()
+
+    const lbDec = saweria.getLeaderboard({ limit: 10, month: '2026-12' })
+    assert.deepStrictEqual(lbDec.monthly.map(e => e.name), ['Siti', 'Andi', 'Rudi'], 'bulanan Desember urut total lalu terbaru')
+    assert.deepStrictEqual(lbDec.allTime.map(e => e.name), ['Rudi', 'Siti', 'Andi'], 'all-time seri 100rb diurut donasi terbaru')
+    assert.strictEqual(lbDec.totals.allTime, 300000)
+    assert.strictEqual(lbDec.totals.month, 250000)
+    assert.strictEqual(lbDec.allTime[0].sultan, false)
+    assert.strictEqual(lbDec.allTime[1].sultan, true)
+    assert.strictEqual(lbDec.allTime[2].sultan, true)
+
+    const lbJan = saweria.getLeaderboard({ limit: 10, month: '2027-01' })
+    assert.deepStrictEqual(lbJan.monthly.map(e => e.name), ['Rudi'])
+    assert.strictEqual(lbJan.totals.month, 50000)
+    assert.strictEqual(lbJan.totals.allTime, 300000)
+    const rankAndi = saweria.getUserRank(andi.key, '2026-12')
+    assert.strictEqual(rankAndi.allTime, 3)
+    assert.strictEqual(rankAndi.monthly, 2)
+
+    assert.strictEqual(saweria.monthKey(new Date('2026-12-31T18:30:00Z')), '2027-01', 'reset bulan mengikuti Asia/Jakarta')
+    assert.ok(saweria.monthLabel('2027-01').toLowerCase().includes('januari'))
+    const text = donorBadge.leaderboardText({
+      view: 'both',
+      monthLabel: saweria.monthLabel('2026-12'),
+      allTime: lbDec.allTime,
+      monthly: lbDec.monthly,
+      totalAll: lbDec.totals.allTime,
+      totalMonth: lbDec.totals.month
+    })
+    assert.ok(text.includes('TOP DONATUR PECADO BOT'))
+    assert.ok(text.includes('BULAN INI'))
+    assert.ok(text.includes('SEPANJANG MASA'))
+    assert.ok(text.includes('🥇 Siti ✨ — Rp100.000'))
+    assert.ok(text.includes('🥇 Andi ✨ — Rp100.000'))
+    assert.ok(text.includes('🥇 Rudi — Rp100.000'))
+    assert.ok(text.includes('Total bulan ini: Rp250.000'))
+    assert.ok(text.includes('Total donasi: Rp300.000'))
+    assert.ok(!text.includes(andi.key.split('@')[0]), 'nomor WA tidak ditampilkan di leaderboard')
+  })
+
+  await test('Saweria: antrean VIP (Emas+) didahulukan tanpa memotong task berjalan', async () => {
+    const { createDispatcher } = require('../lib/task-queue.js')
+    const dispatcher = createDispatcher({ globalLight: 1, globalHeavy: 1 })
+    const order = []
+    let releaseBlocker
+    const blocker = dispatcher.dispatch('628000000000', {
+      priority: 'light',
+      label: 'block',
+      run: () => new Promise(resolve => {
+        order.push('block')
+        releaseBlocker = resolve
+      })
+    })
+    const normal1 = dispatcher.dispatch('628000000000', { priority: 'light', label: 'n1', run: async () => { order.push('normal1') } })
+    const normal2 = dispatcher.dispatch('628000000000', { priority: 'light', label: 'n2', run: async () => { order.push('normal2') } })
+    const vip1 = dispatcher.dispatch('628000000000', { priority: 'light', vip: true, label: 'v1', run: async () => { order.push('vip1') } })
+    const vip2 = dispatcher.dispatch('628000000000', { priority: 'light', vip: true, label: 'v2', run: async () => { order.push('vip2') } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepStrictEqual(order, ['block'], 'VIP tidak boleh memotong task yang sedang berjalan')
+    assert.strictEqual(typeof releaseBlocker, 'function')
+    releaseBlocker()
+    await Promise.all([blocker, normal1, normal2, vip1, vip2])
+    assert.deepStrictEqual(order, ['block', 'vip1', 'vip2', 'normal1', 'normal2'])
+  })
+
+  await test('Saweria: integrasi plugin, admin owner & menu/static wiring', async () => {
+    resetSaweriaStore()
+    const warga = dmMessage('628777777777', { pushName: 'Warga' })
+    const donasiReply = await runPlugin(donasiPlugin, warga, [])
+    assert.ok(donasiReply.includes('DONASI & BADGE'))
+    assert.ok(/DON-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}/.test(donasiReply))
+    assert.ok(donasiReply.includes('Cara sawer'))
+
+    const emailReply = await runPlugin(donasiPlugin, warga, ['email', 'warga@mail.com'])
+    assert.ok(emailReply.includes('w***@mail.com'))
+    const wargaDonor = saweria.resolveDonor(warga)
+    assert.strictEqual(wargaDonor.user.emailHash.length, 64)
+    const badEmailReply = await runPlugin(donasiPlugin, warga, ['email', 'bukan-email'])
+    assert.ok(badEmailReply.includes('tidak valid'))
+    const unlinkReply = await runPlugin(donasiPlugin, warga, ['email', 'hapus'])
+    assert.ok(unlinkReply.includes('dilepas'))
+    assert.strictEqual(saweria.resolveDonor(warga).user.emailMask, '')
+
+    const profilReply = await runPlugin(profilPlugin, warga, [])
+    assert.ok(profilReply.includes('PROFIL PENGGUNA'))
+    assert.ok(profilReply.includes('Warga'))
+    assert.ok(profilReply.includes('6287*****777'))
+    assert.ok(!profilReply.includes('628777777777'))
+
+    const topAll = await runPlugin(topDonaturPlugin, warga, [])
+    assert.ok(topAll.includes('TOP DONATUR PECADO BOT'))
+    assert.ok(topAll.includes('BULAN INI'))
+    assert.ok(topAll.includes('SEPANJANG MASA'))
+    const topMonth = await runPlugin(topDonaturPlugin, warga, ['bulan'])
+    assert.ok(topMonth.includes('BULAN INI') && !topMonth.includes('SEPANJANG MASA'))
+    const topAllOnly = await runPlugin(topDonaturPlugin, warga, ['all'])
+    assert.ok(topAllOnly.includes('SEPANJANG MASA') && !topAllOnly.includes('BULAN INI'))
+
+    // Alias .saweria untuk user non-owner -> kartu donasi; subcommand admin ditolak.
+    const aliasReply = await runPlugin(saweriaAdmin, warga, [])
+    assert.ok(aliasReply.includes('DONASI & BADGE'))
+    const deniedReply = await runPlugin(saweriaAdmin, warga, ['setlink', 'https://saweria.co/evil'])
+    assert.ok(deniedReply.includes('Owner Bot'))
+    assert.strictEqual(saweria.getSettings().link, saweria.defaultLink())
+
+    const appCfg = JSON.parse(read('config.json'))
+    const ownerNumber = String(appCfg.ownerNumber)
+    const owner = dmMessage(ownerNumber, { fromMe: false, pushName: 'Owner' })
+    const ownerGroup = {
+      isGroup: true,
+      chat: '120363000000000002@g.us',
+      sender: `${ownerNumber}@s.whatsapp.net`,
+      fromMe: false,
+      key: { remoteJid: '120363000000000002@g.us' }
+    }
+    const statusReply = await runPlugin(saweriaAdmin, owner, [])
+    assert.ok(statusReply.includes('SAWERIA DONATUR — STATUS'))
+    assert.ok(statusReply.includes('Webhook key'))
+
+    const setlinkReply = await runPlugin(saweriaAdmin, owner, ['setlink', 'pecado'])
+    assert.ok(setlinkReply.includes('https://saweria.co/pecado'))
+    assert.strictEqual(saweria.getSettings().link, 'https://saweria.co/pecado')
+
+    const channelJid = '120363000000000001@newsletter'
+    const chAdd = await runPlugin(saweriaAdmin, owner, ['channel', 'add', channelJid, '628000000000'])
+    assert.ok(chAdd.includes('ditambahkan'))
+    const chList = await runPlugin(saweriaAdmin, owner, ['channel', 'list'])
+    assert.ok(chList.includes(channelJid))
+    const chInvalid = await runPlugin(saweriaAdmin, owner, ['channel', 'add', 'bukan-jid'])
+    assert.ok(chInvalid.includes('tidak valid'))
+    const grpAdd = await runPlugin(saweriaAdmin, ownerGroup, ['group', 'add'])
+    assert.ok(grpAdd.includes('120363000000000002@g.us'))
+    const grpList = await runPlugin(saweriaAdmin, owner, ['group', 'list'])
+    assert.ok(grpList.includes('120363000000000002@g.us'))
+    const grpRemove = await runPlugin(saweriaAdmin, owner, ['group', 'remove', '120363000000000002@g.us'])
+    assert.ok(grpRemove.includes('dihapus'))
+
+    const offReply = await runPlugin(saweriaAdmin, owner, ['announce', 'off'])
+    assert.ok(offReply.includes('dimatikan'))
+    assert.strictEqual(saweria.getSettings().announce, false)
+    const onReply = await runPlugin(saweriaAdmin, owner, ['announce', 'on'])
+    assert.ok(onReply.includes('diaktifkan'))
+    assert.strictEqual(saweria.getSettings().announce, true)
+
+    const annReply = await runPlugin(saweriaAdmin, owner, ['announcer', '628000000001'])
+    assert.ok(annReply.includes('6280*****001'))
+    assert.ok(!annReply.includes('628000000001'))
+    assert.strictEqual(saweria.getSettings().announcerNumber, '628000000001')
+    const annReset = await runPlugin(saweriaAdmin, owner, ['announcer', 'off'])
+    assert.ok(annReset.includes('otomatis'))
+    assert.strictEqual(saweria.getSettings().announcerNumber, '')
+
+    const rejectedTier = await runPlugin(saweriaAdmin, owner, ['badge', 'set', '628444444444', 'vip'])
+    assert.ok(rejectedTier.includes('tidak dikenal'), 'tier di atas Rp100.000 sudah dihapus')
+    const badgeSet = await runPlugin(saweriaAdmin, owner, ['badge', 'set', '628444444444', 'emas'])
+    assert.ok(badgeSet.includes('DONATUR EMAS'))
+    assert.strictEqual(saweria.resolveDonor(dmMessage('628444444444')).badge.tier.id, 'emas')
+    await runPlugin(saweriaAdmin, owner, ['badge', 'set', '628444444444', 'sultan'])
+    const overridden = saweria.resolveDonor(dmMessage('628444444444'))
+    assert.strictEqual(overridden.badge.tier.id, 'emas')
+    assert.strictEqual(overridden.badge.sultan, true)
+    await runPlugin(saweriaAdmin, owner, ['badge', 'set', '628444444444', 'none'])
+    assert.strictEqual(saweria.resolveDonor(dmMessage('628444444444')).badge.tier, null)
+
+    resetTransport()
+    const testDm = await runPlugin(saweriaAdmin, owner, ['test', '50000'])
+    assert.ok(testDm.includes('DM owner'))
+    assert.ok(ownerNotes.some(t => t.includes('DONASI MASUK') && t.includes('Donatur Uji')))
+    const testChannel = await runPlugin(saweriaAdmin, owner, ['test', '50000', 'channel'])
+    assert.ok(testChannel.includes('1/1 target'))
+    assert.strictEqual(sent[sent.length - 1].target.jid, channelJid)
+
+    postDonation({
+      id: 'plugin-pending-1',
+      amount: 20000,
+      name: 'Plugin Pending',
+      message: 'tes klaim plugin',
+      now: Date.parse('2026-12-06T05:00:00Z')
+    })
+    await saweria.flushProcessing()
+    const pendingShort = saweria.getPendingTransactions()[0].shortId
+    const pendingReply = await runPlugin(saweriaAdmin, owner, ['pending'])
+    assert.ok(pendingReply.includes(pendingShort) && pendingReply.includes('Plugin Pending'))
+    const claimReply = await runPlugin(saweriaAdmin, owner, ['claim', pendingShort, '628333333333'])
+    assert.ok(claimReply.includes('berhasil diklaim'))
+    assert.ok(claimReply.includes('6283*****333'))
+    await saweria.flushProcessing()
+    assert.strictEqual(saweria.resolveDonor(dmMessage('628333333333')).user.total, 20000)
+
+    const chRemove = await runPlugin(saweriaAdmin, owner, ['channel', 'remove', channelJid])
+    assert.ok(chRemove.includes('dihapus'))
+    assert.strictEqual(saweria.listAnnounceTargets('channel').length, 0)
+
+    const xevo = read('Xevo.js')
+    assert.ok(xevo.includes("require('./lib/saweria.js')"))
+    assert.ok(xevo.includes("require('./lib/donor-badge.js')"))
+    assert.ok(xevo.includes('donorBadge.decorateReply'))
+    assert.ok(xevo.includes('🏅 *Badge:*'))
+    assert.ok(xevo.includes('*.donasi*'))
+    assert.ok(xevo.includes('*.topdonatur*'))
+    assert.ok(xevo.includes('*.saweria*'))
+    const indexSrc = read('index.js')
+    assert.ok(indexSrc.includes('saweria.setTransport'))
+    assert.ok(indexSrc.includes('saweria.isPriorityMessage(m)'))
+    assert.ok(indexSrc.includes('pickSaweriaSession'))
+    assert.ok(indexSrc.includes('notifySaweriaOwner'))
+    const serverSrc = read('server.js')
+    assert.ok(serverSrc.includes('/api/saweria/webhook'))
+    assert.ok(serverSrc.includes('readRawBody'))
+    assert.ok(serverSrc.includes('saweria.handleWebhook'))
+    assert.ok(serverSrc.toLowerCase().includes('saweria-callback-signature'))
+    assert.ok(serverSrc.indexOf('/api/saweria/webhook') < serverSrc.indexOf('/api/web/guest'), 'webhook route harus sebelum auth/guest')
+    const queueSrc = read('lib/task-queue.js')
+    assert.ok(queueSrc.includes('vip') && queueSrc.includes('firstRegular'))
+    assert.ok(read('plugins/tools/donasi.js').includes("name: 'profil'"))
+    assert.ok(read('plugins/tools/donasi.js').includes("name: 'topdonatur'"))
+    assert.ok(read('plugins/tools/saweria.js').includes("name: 'saweria'"))
+  })
+
+  await test('Saweria: gate plugin minTier/betaTier tanpa membatasi user biasa', async () => {
+    resetSaweriaStore()
+    const loader = require('../lib/plugin-loader.js')
+    const warga = dmMessage('628123450001')
+    const supporter = createDonor('628123450002')
+    postDonation({ id: 'gate-sup', amount: 10000, name: 'Gate Supporter', message: supporter.user.code })
+    const patron = createDonor('628123450003')
+    postDonation({ id: 'gate-pat', amount: 50000, name: 'Gate Patron', message: patron.user.code })
+    const emas = createDonor('628123450004')
+    postDonation({ id: 'gate-emas', amount: 100000, name: 'Gate Emas', message: emas.user.code })
+    await saweria.flushProcessing()
+
+    let called = 0
+    loader.commands.set('gate-test', { name: 'gate-test', minTier: 'patron', run: async () => { called++ } })
+    loader.commands.set('beta-test', { name: 'beta-test', betaTier: 'emas', run: async () => { called++ } })
+    const invoke = async (command, m) => {
+      const replies = []
+      const handled = await loader.handlePluginCommand({
+        command,
+        m,
+        args: [],
+        text: '',
+        reply: async (text) => { replies.push(String(text)) }
+      })
+      return { handled, replies: replies.join('\n') }
+    }
+    try {
+      const r1 = await invoke('gate-test', warga)
+      assert.strictEqual(r1.handled, true)
+      assert.ok(r1.replies.includes('khusus') && r1.replies.includes('PATRON'))
+      assert.strictEqual(called, 0)
+      const r2 = await invoke('gate-test', dmMessage('628123450002'))
+      assert.ok(r2.replies.includes('PATRON'))
+      assert.strictEqual(called, 0)
+      const r3 = await invoke('gate-test', dmMessage('628123450003'))
+      assert.strictEqual(r3.replies, '')
+      assert.strictEqual(called, 1)
+      await invoke('gate-test', dmMessage('628123450004'))
+      assert.strictEqual(called, 2)
+
+      const b1 = await invoke('beta-test', dmMessage('628123450003'))
+      assert.ok(b1.replies.includes('beta') && b1.replies.includes('DONATUR EMAS'))
+      assert.strictEqual(called, 2)
+      await invoke('beta-test', dmMessage('628123450004'))
+      assert.strictEqual(called, 3)
+
+      // Plugin biasa tanpa metadata tetap jalan untuk semua user, termasuk non-donatur.
+      const regular = await invoke('donasi', warga)
+      assert.ok(regular.replies.includes('DONASI & BADGE'))
+
+      const loaderSrc = read('lib/plugin-loader.js')
+      assert.ok(loaderSrc.includes('minTier') && loaderSrc.includes('betaTier'))
+      assert.ok(loaderSrc.includes('checkTierGate'))
+    } finally {
+      loader.commands.delete('gate-test')
+      loader.commands.delete('beta-test')
+    }
+  })
+
+  await saweria.flushProcessing().catch(() => { })
+  for (const p of [saweriaPath, donorBadgePath, donasiPluginPath, saweriaPluginPath]) delete require.cache[p]
+  delete process.env.SAWERIA_DB_PATH
+  try {
+    if (fs.existsSync(saweriaStore)) fs.unlinkSync(saweriaStore)
+  } catch { }
+
   console.log('\nResult: ' + passed + ' passed, ' + failed + ' failed')
 
   if (failed > 0) {

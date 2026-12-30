@@ -31,6 +31,7 @@ const { createMessageDedup } = require('./lib/message-dedup.js')
 const authState = require('./lib/auth-state.js')
 const { getDispatcher, isHeavyCommand, normalizeCommand } = require('./lib/task-queue.js')
 const lidMap = require('./lib/lid-map.js')
+const saweria = require('./lib/saweria.js')
 let handleMessage = require('./Xevo.js')
 
 // RC-5: suppress libsignal key material (rootKey/chainKey/privKey) from logs.
@@ -115,6 +116,101 @@ const pairingStatusMap = new Map()
 const messageStore = new Map() // Cache pesan untuk menangani retry/pre-key WhatsApp E2EE
 const authLocks = authState.createAuthLocks() // serialized auth mutations (RC-2)
 let engineShuttingDown = false
+
+// ---------------------------------------------------------------------------
+// Saweria transport: pengumuman channel/grup & notifikasi owner DM.
+// Dipakai lib/saweria.js lewat setTransport() agar tidak import index.js
+// (menghindari circular dependency).
+// ---------------------------------------------------------------------------
+
+function isConnectedSession(session) {
+  return !!(session && session.conn && session.connected && !session.removed)
+}
+
+function getSaweriaOwnerNumber() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'))
+    const cfgNumber = cleanNumber(cfg.ownerNumber || '')
+    if (isValidNumber(cfgNumber)) return cfgNumber
+  } catch { }
+  const envNumber = cleanNumber(process.env.OWNER_NUMBER || '')
+  if (isValidNumber(envNumber)) return envNumber
+  return ''
+}
+
+function pickSaweriaSession(preferredNumber = '') {
+  const preferred = cleanNumber(preferredNumber || '')
+  if (preferred) {
+    const direct = sessions.get(preferred)
+    if (isConnectedSession(direct)) return direct
+  }
+  try {
+    const announcer = cleanNumber(saweria.getSettings().announcerNumber || '')
+    if (announcer) {
+      const chosen = sessions.get(announcer)
+      if (isConnectedSession(chosen)) return chosen
+    }
+  } catch { }
+  for (const session of sessions.values()) {
+    if (isConnectedSession(session)) return session
+  }
+  return null
+}
+
+async function sendSaweriaTarget(target, text) {
+  const jid = String(target?.jid || '')
+  if (!jid) return { ok: false, error: 'target tidak valid' }
+  const payload = String(text || '')
+  const attempted = new Set()
+  const errors = []
+  const trySession = async (session) => {
+    if (!isConnectedSession(session)) return null
+    const key = session.number || ''
+    if (key) {
+      if (attempted.has(key)) return null
+      attempted.add(key)
+    }
+    try {
+      await session.conn.sendMessage(jid, { text: payload })
+      return { ok: true }
+    } catch (err) {
+      const message = err?.message || String(err)
+      errors.push(message)
+      return { ok: false, error: message }
+    }
+  }
+  const preferred = pickSaweriaSession(target.session || '')
+  if (preferred) {
+    const res = await trySession(preferred)
+    if (res && res.ok) return res
+  }
+  if (target.type !== 'channel') {
+    for (const session of sessions.values()) {
+      const res = await trySession(session)
+      if (res && res.ok) return res
+    }
+  }
+  return { ok: false, error: errors[0] || 'tidak ada sesi WhatsApp terhubung' }
+}
+
+async function notifySaweriaOwner(text) {
+  const ownerNumber = getSaweriaOwnerNumber()
+  if (!ownerNumber) return { ok: false, error: 'ownerNumber belum dikonfigurasi' }
+  const session = pickSaweriaSession('')
+  if (!session) return { ok: false, error: 'tidak ada sesi WhatsApp terhubung' }
+  try {
+    await session.conn.sendMessage(`${ownerNumber}@s.whatsapp.net`, { text: String(text || '') })
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) }
+  }
+}
+
+saweria.setTransport({
+  send: sendSaweriaTarget,
+  notifyOwner: notifySaweriaOwner,
+  retryDelaysMs: saweria.RETRY_DELAYS_MS
+})
 
 // Cache & persist ID pesan untuk mencegah replay / duplikasi saat restart atau redeploy.
 // RC-4 follow-up: bounded per session, not one global 3000-entry bucket.
@@ -954,10 +1050,12 @@ async function _startSession(number, options = {}) {
 
         const { name: commandName } = peekCommand(peekCommandText(m))
         const priority = isHeavyCommand(commandName) ? 'heavy' : 'light'
+        const vip = !!commandName && saweria.isPriorityMessage(m)
         const queueStartedAt = Date.now()
 
         dispatcher.dispatch(number, {
           priority,
+          vip,
           label: commandName || 'text',
           run: async () => {
             const processedMsg = await smsg(conn, m)
@@ -1617,5 +1715,8 @@ module.exports = {
   removeSession,
   disconnectSession,
   reconnectSession,
-  shutdown
+  shutdown,
+  pickSaweriaSession,
+  sendSaweriaTarget,
+  notifySaweriaOwner
 }

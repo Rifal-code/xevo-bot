@@ -24,6 +24,8 @@ const privateLock = require('./lib/private-lock.js')
 const { maskNumber, maskText } = require('./lib/log-redact.js')
 const afk = require('./lib/afk.js')
 const gameSession = require('./lib/game-session.js')
+const saweria = require('./lib/saweria.js')
+const donorBadge = require('./lib/donor-badge.js')
 
 const guessGames = new Map()
 
@@ -478,7 +480,20 @@ module.exports = async (conn, m) => {
       args = parts
     }
 
-    const reply = m.reply.bind(m)
+    // Badge donatur menempel di semua balasan perintah (core + plugin).
+    // Pesan moderasi/sistem dikirim di luar pembungkus ini.
+    let badgeInfo = null
+    try {
+      const donor = saweria.resolveDonor(m, { create: false })
+      if (donor) badgeInfo = donor.badge
+    } catch { }
+    const rawReply = m.reply.bind(m)
+    const reply = (text, ...rest) => {
+      if (typeof text === 'string') {
+        return rawReply(donorBadge.decorateReply(text, badgeInfo), ...rest)
+      }
+      return rawReply(text, ...rest)
+    }
 
     // Mode grup: saat `.botlock on`, member biasa tidak mendapat respons bot.
     // Admin grup, owner, dan pesan dari akun bot sendiri tetap dilayani.
@@ -520,17 +535,23 @@ module.exports = async (conn, m) => {
         const mode = config.mode === 'self' ? 'SELF' : 'PUBLIC'
 
         const senderNum = String(m.sender || '').replace(/@.+/g, '')
-        const menuText = [
+        const menuLines = [
           '⚡ *PECADO BOT — MULTI-SESSION*',
           '━━━━━━━━━━━━━━━━━━━━',
           `👤 *User:* +${senderNum}`,
           `🟢 *Status:* Connected (${mode})`,
           `📶 *Speed:* ${Math.floor(ping)} ms`,
-          `⏱️ *Uptime:* ${days}d ${hours}h ${minutes}m ${seconds}s`,
+          `⏱️ *Uptime:* ${days}d ${hours}h ${minutes}m ${seconds}s`
+        ]
+        if (donorBadge.hasVisibleBadge(badgeInfo)) {
+          menuLines.push(`🏅 *Badge:* ${donorBadge.badgeText(badgeInfo)}`)
+        }
+        menuLines.push(
           '━━━━━━━━━━━━━━━━━━━━',
           '',
           '📌 Ketik *.allmenu* untuk melihat seluruh daftar perintah bot.'
-        ].join('\n')
+        )
+        const menuText = donorBadge.decorateReply(menuLines.join('\n'), badgeInfo)
 
         const menuImage = getMenuImageBuffer()
         try {
@@ -631,6 +652,16 @@ module.exports = async (conn, m) => {
           '│ ⭔ *.flappy*      *.catur*',
           '│ ⭔ *.dadu*  *.koin*  *.suit*  *.tebak*',
           '│ ⭔ *.8ball* *.quote* *.fakta*',
+          '│',
+          '├─「 *DONATUR & SAWERIA* 」',
+          '│ ⭔ *.donasi* [email <email>|hapus]',
+          '│    _Kartu donasi, kode unik & badge_',
+          '│ ⭔ *.profil*',
+          '│    _Profil & badge donatur_',
+          '│ ⭔ *.topdonatur* [bulan|all]',
+          '│    _Leaderboard donatur Saweria_',
+          '│ ⭔ *.saweria* status | setlink | pending ...',
+          '│    _Kelola donatur & pengumuman (owner)_',
           '│',
           '├─「 *SYSTEM & INFO* 」',
           '│ ⭔ *.menu*    *.ping*    *.owner*',

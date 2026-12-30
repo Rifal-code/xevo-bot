@@ -53,10 +53,12 @@ process.on('unhandledRejection', (reason) => {
 const { requestPairing, getPairingStatus, listSessions, getRuntimeStats, removeSession, disconnectSession, reconnectSession, shutdown } = require('./index.js')
 const { maskNumber, maskText } = require('./lib/log-redact.js')
 const authGuard = require('./lib/auth-guard.js')
+const saweria = require('./lib/saweria.js')
 
 const PORT = Number(process.env.PORT) || 5004
 const PUBLIC = path.join(__dirname, 'public')
 const rate = new Map()
+const saweriaRate = new Map()
 const CONFIG = path.join(__dirname, 'config.json')
 
 const DATA_DIR = path.join(__dirname, 'database')
@@ -144,6 +146,9 @@ const sweepTimer = setInterval(() => {
   for (const [ip, item] of rate.entries()) {
     if (!item.reset || item.reset < now - 60000) rate.delete(ip)
   }
+  for (const [ip, item] of saweriaRate.entries()) {
+    if (!item.reset || item.reset < now - 60000) saweriaRate.delete(ip)
+  }
 }, 5 * 60 * 1000)
 if (typeof sweepTimer.unref === 'function') sweepTimer.unref()
 
@@ -191,6 +196,33 @@ function readBody(req) {
   })
 }
 
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    let settled = false
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      if (err) reject(err)
+      else resolve(value)
+    }
+    req.on('data', chunk => {
+      if (settled) return
+      total += chunk.length
+      if (total > maxBytes) {
+        const err = new Error('Payload terlalu besar.')
+        err.code = 'BODY_TOO_LARGE'
+        return finish(err)
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => finish(null, Buffer.concat(chunks)))
+    req.on('error', err => finish(err))
+    req.on('aborted', () => finish(new Error('Request aborted.')))
+  })
+}
+
 function allowed(req) {
   const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').toString().split(',')[0].trim()
   const now = Date.now()
@@ -207,6 +239,40 @@ function allowed(req) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`)
 
+  // ===== SAWERIA WEBHOOK (publik, diautentikasi HMAC dari Saweria) =====
+  if (req.method === 'POST' && url.pathname === '/api/saweria/webhook') {
+    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').toString().split(',')[0].trim()
+    const now = Date.now()
+    const bucket = saweriaRate.get(ip) || { count: 0, reset: now + 60000 }
+    if (now > bucket.reset) {
+      bucket.count = 0
+      bucket.reset = now + 60000
+    }
+    bucket.count += 1
+    saweriaRate.set(ip, bucket)
+    if (bucket.count > 120) {
+      return send(res, 429, JSON.stringify({ ok: false, message: 'Terlalu banyak request.' }))
+    }
+    let rawBody
+    try {
+      rawBody = await readRawBody(req, saweria.WEBHOOK_MAX_BODY)
+    } catch (err) {
+      if (err?.code === 'BODY_TOO_LARGE') {
+        return send(res, 413, JSON.stringify({ ok: false, message: 'Payload terlalu besar.' }))
+      }
+      return send(res, 400, JSON.stringify({ ok: false, message: 'Body tidak valid.' }))
+    }
+    try {
+      const result = saweria.handleWebhook({
+        rawBody,
+        signature: req.headers['saweria-callback-signature']
+      })
+      return send(res, result.status, JSON.stringify(result.body))
+    } catch (err) {
+      console.error('❌ [Saweria Webhook]', maskText(err?.message || err))
+      return send(res, 500, JSON.stringify({ ok: false }))
+    }
+  }
 
   // ===== GUEST ACCESS / GLOBAL CHAT =====
   if (req.method === 'POST' && url.pathname === '/api/web/guest') {
