@@ -193,17 +193,71 @@ async function sendSaweriaTarget(target, text) {
   return { ok: false, error: errors[0] || 'tidak ada sesi WhatsApp terhubung' }
 }
 
+function sessionSelfLid(session) {
+  const raw = session?.conn?.user?.lid || ''
+  if (!raw) return ''
+  return String(raw).replace(/:\d+@/, '@')
+}
+
 async function notifySaweriaOwner(text) {
   const ownerNumber = getSaweriaOwnerNumber()
   if (!ownerNumber) return { ok: false, error: 'ownerNumber belum dikonfigurasi' }
-  const session = pickSaweriaSession('')
-  if (!session) return { ok: false, error: 'tidak ada sesi WhatsApp terhubung' }
-  try {
-    await session.conn.sendMessage(`${ownerNumber}@s.whatsapp.net`, { text: String(text || '') })
-    return { ok: true }
-  } catch (err) {
-    return { ok: false, error: err?.message || String(err) }
+  const payload = String(text || '')
+  const ownerJid = `${ownerNumber}@s.whatsapp.net`
+  const errors = []
+  const attempted = new Set()
+
+  const trySend = async (session, jid, label) => {
+    if (!isConnectedSession(session)) return null
+    const key = `${session.number || ''}:${label}`
+    if (attempted.has(key)) return null
+    attempted.add(key)
+    try {
+      await session.conn.sendMessage(jid, { text: payload })
+      return { ok: true }
+    } catch (err) {
+      errors.push(err?.message || String(err))
+      return { ok: false, error: err?.message || String(err) }
+    }
   }
+
+  let announcerNumber = ''
+  try {
+    announcerNumber = cleanNumber(saweria.getSettings().announcerNumber || '')
+  } catch { }
+
+  // 1. Kirim DM ke PN owner lewat sesi lain (announcer dulu, lalu sesi
+  // terhubung lainnya). Jangan pakai sesi milik nomor owner sendiri untuk
+  // target PN: WhatsApp menolak kirim ke nomor sendiri dengan bad-request.
+  const order = []
+  if (announcerNumber) order.push(sessions.get(announcerNumber))
+  order.push(...sessions.values())
+  const triedNumbers = new Set()
+  for (const session of order) {
+    if (!isConnectedSession(session)) continue
+    const number = session.number || ''
+    if (number === ownerNumber) continue
+    if (number) {
+      if (triedNumbers.has(number)) continue
+      triedNumbers.add(number)
+    }
+    const res = await trySend(session, ownerJid, 'pn')
+    if (res && res.ok) return { ok: true }
+  }
+
+  // 2. Fallback: nomor owner sendiri adalah sesi bot (owner menjalankan bot
+  // dari akunnya sendiri). Kirim ke chat "Pesan Sendiri" lewat LID sesi itu.
+  const ownerSession = sessions.get(ownerNumber)
+  if (isConnectedSession(ownerSession)) {
+    const selfLid = sessionSelfLid(ownerSession)
+    if (selfLid) {
+      const res = await trySend(ownerSession, selfLid, 'self-lid')
+      if (res && res.ok) return { ok: true }
+    }
+  }
+
+  if (!errors.length) return { ok: false, error: 'tidak ada sesi WhatsApp terhubung' }
+  return { ok: false, error: errors[errors.length - 1] }
 }
 
 saweria.setTransport({

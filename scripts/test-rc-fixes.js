@@ -1667,6 +1667,8 @@ async function main() {
     assert.ok(indexSrc.includes('saweria.isPriorityMessage(m)'))
     assert.ok(indexSrc.includes('pickSaweriaSession'))
     assert.ok(indexSrc.includes('notifySaweriaOwner'))
+    assert.ok(indexSrc.includes('sessionSelfLid'), 'DM owner harus punya fallback self-LID')
+    assert.ok(indexSrc.includes("number === ownerNumber"), 'DM owner tidak boleh dikirim ke PN sendiri dari sesi owner')
     const serverSrc = read('server.js')
     assert.ok(serverSrc.includes('/api/saweria/webhook'))
     assert.ok(serverSrc.includes('readRawBody'))
