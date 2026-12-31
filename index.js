@@ -923,7 +923,16 @@ async function _startSession(number, options = {}) {
 
   conn.sendMessage = async (jid, content, options) => {
     const target = lidMap.resolveSendTarget(jid, content, selfJids())
+    const targetKind = lidMap.jidKind(jid)
+    const alt = lidMap.alternateJid(jid)
+    const hasAlt = alt !== null
     const targetLabel = target.media || 'pesan'
+    const mappingInfo = hasAlt ? `->${alt.kind}(${alt.jid})` : 'no-mapping'
+    // Masked diagnostics for private-chat delivery (RC-6)
+    // Track: jidKind, whether LID→PN mapping exists, switched/blocked status
+    // Note: full numbers are masked; only kind/jid structure is logged
+    const diagMsg = `[DIAG] sendMessage jidKind=${targetKind} mapping=${mappingInfo} switched=${target.switched} blockedSelf=${target.blockedSelf} media=${target.media} (${maskNumber(number)})`
+    console.log(diagMsg)
     if (target.media === 'audio') content = stripAudioAdReply(content)
     if (target.blockedSelf) {
       console.log(`📤 [Send] ${targetLabel} ${lidMap.jidKind(jid)}->${target.kind} dilewati (nomor bot sendiri) (${maskNumber(number)})`)
