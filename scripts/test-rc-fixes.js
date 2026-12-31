@@ -1363,7 +1363,7 @@ async function main() {
   await test('Saweria: batas tier kumulatif (maks Rp100rb), Sultan permanen & prioritas Emas', async () => {
     resetSaweriaStore()
     const cases = [
-      [9999, null], [10000, 'supporter'], [49999, 'supporter'],
+      [4999, null], [5000, 'supporter'], [49999, 'supporter'],
       [50000, 'patron'], [99999, 'patron'],
       [100000, 'emas'], [249999, 'emas'],
       [500000, 'emas']

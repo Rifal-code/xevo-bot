@@ -70,8 +70,8 @@ Dihitung dari **total donasi kumulatif yang sudah cocok (matched)**, seumur hidu
 
 | Tier | Badge | Syarat total | Perks | Fase |
 |---|---|---|---|---|
-| — | 🤝 Donatur | < Rp10.000 | Tercatat di ledger & leaderboard, belum dapat header | 1 |
-| 1 | 🥉 Supporter | ≥ Rp10.000 | Badge di header balasan, `.menu`, `.profil`, leaderboard | 1 |
+| — | 🤝 Donatur | < Rp5.000 | Tercatat di ledger & leaderboard, belum dapat header | 1 |
+| 1 | 🥉 Supporter | ≥ Rp5.000 | Badge di header balasan, `.menu`, `.profil`, leaderboard | 1 |
 | 2 | 🥈 Patron | ≥ Rp50.000 | + pengumuman otomatis ke channel/grup (pengakuan) | 1 |
 | 3 | 🥇 Donatur Emas | ≥ Rp100.000 | + prioritas antrean command + akses fitur eksklusif/beta (`minTier`/`betaTier`) | 1–2 |
 | ✨ | **Sultan** | Satu donasi ≥ Rp100.000 | Badge permanen di samping tier (sekali dapat, tidak hilang) | 1 |
@@ -130,7 +130,7 @@ Semua balasan perintah (command) kepada donatur diberi header di atas isi:
 
 💌 Cara sawer:
 1. Buka https://saweria.co/username
-2. Tulis nominal bebas (min. Rp10.000 untuk badge)
+2. Tulis nominal bebas (min. Rp5.000 untuk badge)
 3. Tulis kode *DON-7K3Q* di kolom pesan
 ```
 
@@ -345,7 +345,7 @@ Ditambahkan ke `scripts/test-rc-fixes.js` dengan `SAWERIA_DB_PATH` sementara:
 - HMAC valid / signature salah / payload diubah.
 - Duplikat `id` → satu transaksi, satu pengumuman.
 - Pencocokan: kode (case-insensitive & tanpa strip), gifting via kode, email (hash), unmatched → pending → claim.
-- Batas tier: 9.999 / 10.000 / 49.999 / 50.000 / 100.000 (tier tertinggi, total di atasnya tetap Emas); kumulatif lintas transaksi; Sultan hanya sekali dapat & tetap tersimpan.
+- Batas tier: 4.999 / 5.000 / 49.999 / 50.000 / 100.000 (tier tertinggi, total di atasnya tetap Emas); kumulatif lintas transaksi; Sultan hanya sekali dapat & tetap tersimpan.
 - Leaderboard: urutan, seri, reset bulanan (jam tetap).
 - Header: tier benar, Sultan, tidak dobel.
 - Sanitasi nama/pesan (newline, markdown, panjang).
