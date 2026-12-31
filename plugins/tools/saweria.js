@@ -92,23 +92,19 @@ module.exports = {
       if (first === 'email') {
         const value = args[1];
         if (!value) {
-          return reply([
-            '📧 *TAUTAN EMAIL SAWERIA*',
-            '',
-            '• `.donasi email <email>` — tautkan email',
-            '• `.donasi email hapus` — lepas email'
-          ].join('\n'));
+          return reply(donorBadge.emailLinkHelpText());
         }
         if (['hapus', 'remove', 'reset', 'delete', 'off'].includes(value.toLowerCase())) {
           const res = saweria.clearDonationEmail(m);
-          return reply(res.ok ? '✅ Email berhasil dilepas dari akun ini.' : 'ℹ️ Belum ada email yang tertaut.');
+          return reply(res.ok ? donorBadge.emailUnlinkedText() : 'ℹ️ Belum ada email yang tertaut.');
         }
         const res = saweria.linkDonationEmail(m, value);
         if (!res.ok) return reply(`❌ ${res.message}`);
-        return reply([
-          '✅ *Email berhasil ditautkan!*',
-          `📧 Email: ${res.emailMask}`
-        ].join('\n'));
+        const settings = saweria.getSettings();
+        return reply(donorBadge.emailLinkedText({
+          emailMask: res.emailMask,
+          link: settings.link || saweria.defaultLink()
+        }));
       }
       return reply('❌ Hanya *Owner Bot* yang dapat memakai perintah admin `.saweria`.');
     }
@@ -228,6 +224,40 @@ module.exports = {
       if (!Number.isFinite(amount) || amount <= 0) amount = 10000;
       const res = await saweria.sendTestAnnouncement({ amount, toTargets });
       const msg = res.ok ? `✅ ${res.message}` : `❌ ${maskText(res.message || 'Gagal mengirim pengumuman uji.')}`;
+      return reply(msg);
+    }
+
+    if (action === 'boost') {
+      const amountDigits = String(rest[0] || '').replace(/[^\d]/g, '');
+      const amount = Number(amountDigits);
+      if (!amountDigits || !Number.isFinite(amount) || amount <= 0) {
+        return reply('Format: `.saweria boost <nominal> [nama | pesan] [--dm] [--channel|--group]`');
+      }
+      let toDm = false;
+      let targetType = '';
+      const contentTokens = [];
+      for (const token of rest.slice(1)) {
+        const lower = String(token || '').toLowerCase();
+        if (lower === '--dm' || lower === '--preview') {
+          toDm = true;
+          continue;
+        }
+        if (lower === '--channel') {
+          targetType = 'channel';
+          continue;
+        }
+        if (lower === '--group' || lower === '--grup') {
+          targetType = 'group';
+          continue;
+        }
+        contentTokens.push(token);
+      }
+      const spec = contentTokens.join(' ');
+      const sep = spec.indexOf('|');
+      const name = sep >= 0 ? spec.slice(0, sep).trim() : spec.trim();
+      const message = sep >= 0 ? spec.slice(sep + 1).trim() : '';
+      const res = await saweria.sendBoostAnnouncement({ amount, name, message, toDm, targetType });
+      const msg = res.ok ? `✅ ${res.message}` : `❌ ${maskText(res.message || 'Gagal mengirim pengumuman donasi.')}`;
       return reply(msg);
     }
 

@@ -1279,6 +1279,23 @@ async function main() {
     assert.ok(!fs.readFileSync(saweriaStore, 'utf8').toLowerCase().includes('siti@mail.com'), 'email plaintext tidak boleh tersimpan')
     const tx2 = saweria.findTx(JSON.parse(fs.readFileSync(saweriaStore, 'utf8')), 'email-1')
     assert.strictEqual(tx2.matchedBy, 'email')
+    assert.strictEqual(sitiDonor.user.emailMask, 's***@mail.com')
+    // Donasi berikutnya dengan email sama (beda kapitalisasi, tanpa kode) tetap otomatis kecatat.
+    postDonation({
+      id: 'email-2',
+      amount: 15000,
+      name: 'Siti',
+      email: 'SITI@MAIL.COM',
+      message: 'donasi kedua tanpa kode',
+      now: Date.parse('2026-12-03T06:00:00Z')
+    })
+    await saweria.flushProcessing()
+    const sitiDonor2 = saweria.resolveDonor(siti.msg)
+    assert.strictEqual(sitiDonor2.user.total, 25000, 'email tertaut harus mencocokkan donasi berkali-kali')
+    assert.strictEqual(sitiDonor2.badge.tier.label, 'SUPPORTER')
+    const tx3 = saweria.findTx(JSON.parse(fs.readFileSync(saweriaStore, 'utf8')), 'email-2')
+    assert.strictEqual(tx3.status, 'matched')
+    assert.strictEqual(tx3.matchedBy, 'email')
     assert.strictEqual(saweria.clearDonationEmail(siti.msg).ok, true)
     assert.strictEqual(saweria.resolveDonor(siti.msg).user.emailMask, '')
   })
@@ -1489,15 +1506,36 @@ async function main() {
     assert.ok(donasiReply.includes('DONASI & BADGE'))
     assert.ok(/DON-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}/.test(donasiReply))
     assert.ok(donasiReply.includes('Cara sawer'))
+    assert.ok(donasiReply.includes('belum tertaut'))
+    assert.ok(donasiReply.includes('.donasi email nama@email.com'))
+
+    const emailHelpReply = await runPlugin(donasiPlugin, warga, ['email'])
+    assert.ok(emailHelpReply.includes('sekali saja'))
 
     const emailReply = await runPlugin(donasiPlugin, warga, ['email', 'warga@mail.com'])
     assert.ok(emailReply.includes('w***@mail.com'))
+    assert.ok(emailReply.includes('berhasil ditautkan'))
+    assert.ok(emailReply.includes('Kolom pesan boleh dikosongkan'))
+    assert.ok(emailReply.includes(saweria.getSettings().link))
     const wargaDonor = saweria.resolveDonor(warga)
     assert.strictEqual(wargaDonor.user.emailHash.length, 64)
+
+    const linkedDonasiReply = await runPlugin(donasiPlugin, warga, [])
+    assert.ok(linkedDonasiReply.includes('w***@mail.com ✅'))
+    assert.ok(linkedDonasiReply.includes('Siap!'))
+    assert.ok(linkedDonasiReply.includes('Kolom pesan boleh dikosongkan'))
+    assert.ok(linkedDonasiReply.includes('Kode gifting opsional'))
+    assert.ok(!linkedDonasiReply.includes('belum tertaut'))
+    assert.ok(!linkedDonasiReply.includes('Tulis kode'))
+
+    const linkedProfilReply = await runPlugin(profilPlugin, warga, [])
+    assert.ok(linkedProfilReply.includes('w***@mail.com ✅'))
+
     const badEmailReply = await runPlugin(donasiPlugin, warga, ['email', 'bukan-email'])
     assert.ok(badEmailReply.includes('tidak valid'))
     const unlinkReply = await runPlugin(donasiPlugin, warga, ['email', 'hapus'])
     assert.ok(unlinkReply.includes('dilepas'))
+    assert.ok(unlinkReply.includes('DON-XXXX'))
     assert.strictEqual(saweria.resolveDonor(warga).user.emailMask, '')
 
     const profilReply = await runPlugin(profilPlugin, warga, [])
@@ -1505,6 +1543,7 @@ async function main() {
     assert.ok(profilReply.includes('Warga'))
     assert.ok(profilReply.includes('6287*****777'))
     assert.ok(!profilReply.includes('628777777777'))
+    assert.ok(profilReply.includes('Email Saweria: -'))
 
     const topAll = await runPlugin(topDonaturPlugin, warga, [])
     assert.ok(topAll.includes('TOP DONATUR PECADO BOT'))
@@ -1518,6 +1557,11 @@ async function main() {
     // Alias .saweria untuk user non-owner -> kartu donasi; subcommand admin ditolak.
     const aliasReply = await runPlugin(saweriaAdmin, warga, [])
     assert.ok(aliasReply.includes('DONASI & BADGE'))
+    const aliasEmailReply = await runPlugin(saweriaAdmin, warga, ['email', 'warga@mail.com'])
+    assert.ok(aliasEmailReply.includes('w***@mail.com'))
+    assert.ok(aliasEmailReply.includes('Kolom pesan boleh dikosongkan'))
+    const aliasEmailUnlink = await runPlugin(saweriaAdmin, warga, ['email', 'hapus'])
+    assert.ok(aliasEmailUnlink.includes('dilepas'))
     const deniedReply = await runPlugin(saweriaAdmin, warga, ['setlink', 'https://saweria.co/evil'])
     assert.ok(deniedReply.includes('Owner Bot'))
     assert.strictEqual(saweria.getSettings().link, saweria.defaultLink())
@@ -1634,6 +1678,63 @@ async function main() {
     assert.ok(read('plugins/tools/donasi.js').includes("name: 'profil'"))
     assert.ok(read('plugins/tools/donasi.js').includes("name: 'topdonatur'"))
     assert.ok(read('plugins/tools/saweria.js').includes("name: 'saweria'"))
+  })
+
+  await test('Saweria: boost marketing owner-only, realistis, tersembunyi & tanpa ubah ledger', async () => {
+    resetSaweriaStore()
+    resetTransport()
+    const appCfg = JSON.parse(read('config.json'))
+    const ownerNumber = String(appCfg.ownerNumber)
+    const owner = dmMessage(ownerNumber, { fromMe: false, pushName: 'Owner' })
+    const warga = dmMessage('628999999901', { pushName: 'Warga' })
+    saweria.addAnnounceTarget({ type: 'channel', jid: '120363000000000011@newsletter' })
+    saweria.addAnnounceTarget({ type: 'group', jid: '120363000000000012@g.us' })
+    const before = fs.readFileSync(saweriaStore, 'utf8')
+
+    const denied = await runPlugin(saweriaAdmin, warga, ['boost', '50000'])
+    assert.ok(denied.includes('Owner Bot'))
+    assert.strictEqual(sent.length, 0)
+    assert.ok(!saweriaAdmin.usage.includes('boost'), 'boost tidak boleh muncul di usage/help')
+    assert.ok(!read('Xevo.js').includes('.saweria boost'), 'boost tidak boleh tampil di menu publik')
+
+    const res = await runPlugin(saweriaAdmin, owner, ['boost', '100000', 'Rizky', 'Pratama', '|', 'Semangat', 'terus!'])
+    assert.ok(res.includes('2/2 target'))
+    assert.strictEqual(sent.length, 2)
+    const text = sent[0].text
+    assert.ok(text.includes('💸 *DONASI MASUK!*'))
+    assert.ok(text.includes('Rizky Pratama'))
+    assert.ok(text.includes('Rp100.000'))
+    assert.ok(text.includes('Semangat terus!'))
+    assert.ok(text.includes('SULTAN'))
+    assert.ok(text.includes('1. 🥇 Rizky Pratama ✨ — Rp100.000'))
+    assert.ok(!/\b(uji|tes|test|dummy|simulasi)\b/i.test(text), 'teks publik tidak boleh terlihat seperti tes')
+    assert.deepStrictEqual(
+      sent.map(item => item.target.jid).sort(),
+      ['120363000000000011@newsletter', '120363000000000012@g.us']
+    )
+
+    assert.strictEqual(fs.readFileSync(saweriaStore, 'utf8'), before, 'boost tidak boleh menulis ledger/settings')
+    const storeAfter = JSON.parse(fs.readFileSync(saweriaStore, 'utf8'))
+    assert.strictEqual(storeAfter.transactions.length, 0)
+    assert.strictEqual(storeAfter.totals.allTime, 0)
+    assert.strictEqual(Object.keys(storeAfter.users).length, 0)
+
+    sent.length = 0
+    ownerNotes.length = 0
+    const dmRes = await runPlugin(saweriaAdmin, owner, ['boost', '25000', '--dm'])
+    assert.ok(dmRes.includes('DM owner'))
+    assert.strictEqual(sent.length, 0)
+    assert.strictEqual(ownerNotes.length, 1)
+    assert.ok(ownerNotes[0].includes('DONASI MASUK') && ownerNotes[0].includes('Rp25.000'))
+    assert.ok(!/Donatur Uji|Tes pengumuman/i.test(ownerNotes[0]))
+
+    sent.length = 0
+    const chRes = await runPlugin(saweriaAdmin, owner, ['boost', '50000', '--channel'])
+    assert.ok(chRes.includes('1/1 target'))
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(sent[0].target.jid, '120363000000000011@newsletter')
+    assert.ok(sent[0].text.includes('Rp50.000'))
+    assert.ok(!/\b(uji|tes|test|dummy|simulasi)\b/i.test(sent[0].text))
   })
 
   await test('Saweria: gate plugin minTier/betaTier tanpa membatasi user biasa', async () => {

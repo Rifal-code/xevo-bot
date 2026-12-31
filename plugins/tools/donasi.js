@@ -7,7 +7,7 @@ const donasiPlugin = {
   name: 'donasi',
   aliases: ['nyawer'],
   category: 'tools',
-  description: 'Kartu donasi Saweria, kode unik, badge, dan tautan email.',
+  description: 'Kartu donasi Saweria, tautkan email sekali untuk donasi otomatis, badge.',
   usage: '.donasi | .donasi email <email> | .donasi email hapus',
 
   async run({ m, args, reply }) {
@@ -16,29 +16,21 @@ const donasiPlugin = {
     if (action === 'email') {
       const value = args[1];
       if (!value) {
-        return reply([
-          '📧 *TAUTAN EMAIL SAWERIA*',
-          '',
-          '• `.donasi email <email>` — tautkan email',
-          '• `.donasi email hapus` — lepas email',
-          '',
-          '_Email disimpan sebagai hash SHA-256, dipakai untuk mencocokkan donasi Saweria otomatis._'
-        ].join('\n'));
+        return reply(donorBadge.emailLinkHelpText());
       }
       if (['hapus', 'remove', 'reset', 'delete', 'off'].includes(value.toLowerCase())) {
         const res = saweria.clearDonationEmail(m);
         return reply(res.ok
-          ? '✅ Email berhasil dilepas dari akun ini.'
+          ? donorBadge.emailUnlinkedText()
           : 'ℹ️ Belum ada email yang tertaut.');
       }
       const res = saweria.linkDonationEmail(m, value);
       if (!res.ok) return reply(`❌ ${res.message}`);
-      return reply([
-        '✅ *Email berhasil ditautkan!*',
-        `📧 Email: ${res.emailMask}`,
-        '',
-        '_Donasi Saweria dengan email yang sama akan otomatis tercatat untuk akun ini._'
-      ].join('\n'));
+      const settings = saweria.getSettings();
+      return reply(donorBadge.emailLinkedText({
+        emailMask: res.emailMask,
+        link: settings.link || saweria.defaultLink()
+      }));
     }
 
     const card = saweria.donationCardFor(m);

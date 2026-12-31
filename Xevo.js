@@ -655,7 +655,7 @@ module.exports = async (conn, m) => {
           '│',
           '├─「 *DONATUR & SAWERIA* 」',
           '│ ⭔ *.donasi* [email <email>|hapus]',
-          '│    _Kartu donasi, kode unik & badge_',
+          '│    _Kartu donasi, tautan email & badge_',
           '│ ⭔ *.profil*',
           '│    _Profil & badge donatur_',
           '│ ⭔ *.topdonatur* [bulan|all]',
