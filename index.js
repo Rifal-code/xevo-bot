@@ -1065,13 +1065,24 @@ async function _startSession(number, options = {}) {
 
   conn.ev.on('messages.upsert', async (chatUpdate) => {
     try {
+      const upType = chatUpdate?.type
+      const incoming = chatUpdate?.messages || []
+
+      // Diagnosa RVO: catat setiap view-once yang benar-benar sampai ke socket,
+      // sebelum disaring oleh dedup/timestamp/tipe upsert.
+      for (const raw of incoming) {
+        if (rvo.isViewOnceCandidate(raw)) {
+          console.warn(`👁️ [RVO] mentah masuk type=${upType} ${rvo.describeMessage(raw)} (${maskNumber(number)})`)
+        }
+      }
+
       // Abaikan sync riwayat pesan lama / app state sync. Pesan offline yang
       // diantrekan server saat reconnect datang sebagai 'append' dan tetap
       // diproses (filter umur di bawah menolak backlog lama).
       if (chatUpdate.type !== 'notify' && chatUpdate.type !== 'append') return
 
       let batchProcessed = 0
-      for (const m of chatUpdate.messages || []) {
+      for (const m of incoming) {
         // Yield to the macrotask queue regularly: a large batch (offline
         // backlog / retry storm) would otherwise run as one long microtask
         // chain and starve keepalive + HTTP timers.
@@ -1079,10 +1090,13 @@ async function _startSession(number, options = {}) {
           await new Promise(resolve => setImmediate(resolve))
         }
 
-        if (!m?.message && m?.key?.isViewOnce) {
-          console.warn(`⚠️ [RVO] view-once diterima tanpa isi pesan (${maskNumber(number)})`)
+        const viewOnceCandidate = rvo.isViewOnceCandidate(m)
+        if (!m?.message || m.key?.remoteJid === 'status@broadcast') {
+          if (viewOnceCandidate) {
+            console.warn(`⚠️ [RVO] view-once diabaikan: ${!m?.message ? 'tanpa isi pesan' : 'status broadcast'} (${rvo.describeMessage(m)}) (${maskNumber(number)})`)
+          }
+          continue
         }
-        if (!m?.message || m.key?.remoteJid === 'status@broadcast') continue
 
         const msgId = m.key?.id
 
@@ -1092,12 +1106,18 @@ async function _startSession(number, options = {}) {
 
         // 1. Dedup per sesi (RC-4): dua bot di grup yang sama tidak lagi saling menelan pesan.
         if (msgId && isMessageProcessed(number, msgId)) {
+          if (viewOnceCandidate) {
+            console.warn(`⚠️ [RVO] view-once diabaikan: duplikat (${maskNumber(number)})`)
+          }
           continue
         }
 
         // 2. Sesi yang belum pernah 'open' hanya menerima backlog offline -> abaikan.
         //    Setelah pernah open, pesan tetap diproses agar command tidak hilang saat reconnect.
         if (!session.connectedAt) {
+          if (viewOnceCandidate) {
+            console.warn(`⚠️ [RVO] view-once diabaikan: sesi belum connectedAt (${maskNumber(number)})`)
+          }
           if (msgId) markMessageProcessed(number, msgId)
           continue
         }
@@ -1122,6 +1142,9 @@ async function _startSession(number, options = {}) {
 
         // Tolak pesan tanpa timestamp valid (NaN/0/negatif) karena bukan pesan chat interaktif realtime
         if (!msgTimestamp || isNaN(msgTimestamp) || msgTimestamp <= 0) {
+          if (viewOnceCandidate) {
+            console.warn(`⚠️ [RVO] view-once diabaikan: timestamp tidak valid (${maskNumber(number)})`)
+          }
           if (msgId) markMessageProcessed(number, msgId)
           continue
         }
@@ -1131,6 +1154,9 @@ async function _startSession(number, options = {}) {
         // 4. Abaikan pesan yang dikirim sebelum bot terhubung (backlog offline).
         // Toleransi 30 detik untuk clock skew antara server dan WhatsApp.
         if (msgTimestamp < session.connectedAt - 30) {
+          if (viewOnceCandidate) {
+            console.warn(`⚠️ [RVO] view-once diabaikan: dikirim sebelum bot terhubung/restart (${maskNumber(number)})`)
+          }
           if (msgId) markMessageProcessed(number, msgId)
           continue
         }

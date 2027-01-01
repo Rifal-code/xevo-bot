@@ -1859,9 +1859,35 @@ async function main() {
     assert.strictEqual(text.kind, 'text')
     assert.strictEqual(text.text, 'pesan sekali lihat')
 
+    const ptv = rvo.extractViewOnce(viewOnceMessage({
+      ptvMessage: { mediaKey: 'k-ptv', directPath: '/d/ptv', mimetype: 'video/mp4' }
+    }))
+    assert.strictEqual(ptv.kind, 'video')
+    assert.strictEqual(ptv.mediaType, 'video')
+
     assert.strictEqual(rvo.extractViewOnce({ conversation: 'chat biasa' }), null)
     assert.strictEqual(rvo.extractViewOnce({ imageMessage: { viewOnce: false, mediaKey: 'k', url: 'u' } }), null)
     assert.strictEqual(rvo.extractViewOnce(viewOnceMessage({ imageMessage: { caption: 'tanpa media' } })), null)
+  })
+
+  await test('RVO: deteksi kandidat view-once dan ringkasan diagnosa', () => {
+    assert.strictEqual(rvo.isViewOnceCandidate({ key: { isViewOnce: true } }), true)
+    assert.strictEqual(rvo.isViewOnceCandidate({ message: { imageMessage: { viewOnce: true } } }), true)
+    assert.strictEqual(rvo.isViewOnceCandidate({
+      message: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true } } } }
+    }), true)
+    assert.strictEqual(rvo.isViewOnceCandidate({ message: { conversation: 'halo' } }), false)
+
+    const stub = rvo.describeMessage({
+      key: { fromMe: false, isViewOnce: true, remoteJid: '123@lid' }
+    })
+    assert.ok(stub.includes('keyViewOnce') && stub.includes('noMessage') && stub.includes('chat=lid'))
+
+    const wrapped = rvo.describeMessage({
+      key: { fromMe: true, remoteJid: '628123@s.whatsapp.net' },
+      message: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true } } } }
+    })
+    assert.ok(wrapped.includes('viewOnceMessageV2') && wrapped.includes('chat=pn'))
   })
 
   await test('RVO: cache per chat, TTL, batas entri, dan pembersihan', () => {
