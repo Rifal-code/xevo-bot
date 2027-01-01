@@ -519,6 +519,7 @@ function peekCommandText(m) {
   let msg = m?.message || {}
   for (let i = 0; i < 4; i++) {
     const next = msg.ephemeralMessage?.message ||
+      msg.deviceSentMessage?.message ||
       msg.viewOnceMessage?.message ||
       msg.viewOnceMessageV2?.message ||
       msg.viewOnceMessageV2Extension?.message ||
@@ -1078,6 +1079,9 @@ async function _startSession(number, options = {}) {
           await new Promise(resolve => setImmediate(resolve))
         }
 
+        if (!m?.message && m?.key?.isViewOnce) {
+          console.warn(`⚠️ [RVO] view-once diterima tanpa isi pesan (${maskNumber(number)})`)
+        }
         if (!m?.message || m.key?.remoteJid === 'status@broadcast') continue
 
         const msgId = m.key?.id
@@ -1151,7 +1155,9 @@ async function _startSession(number, options = {}) {
           run: async () => {
             const processedMsg = await smsg(conn, m)
             if (!processedMsg) return
-            try { rvo.rememberIncoming(processedMsg) } catch { }
+            try { rvo.rememberIncoming(processedMsg) } catch (err) {
+              console.warn(`⚠️ [RVO] gagal menyimpan view-once: ${maskText(err?.message || err)}`)
+            }
             if (commandName) {
               console.log(`📥 [CMD] .${commandName} (${maskNumber(number)}) lane=${priority}`)
             }

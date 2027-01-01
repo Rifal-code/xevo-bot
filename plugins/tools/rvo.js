@@ -4,14 +4,21 @@ const rvo = require('../../lib/rvo.js');
 const { maskText } = require('../../lib/log-redact.js');
 
 function resolveEntry(m) {
+  const aliases = rvo.messageAliases(m);
   const quotedId = m.quoted?.id || m.msg?.contextInfo?.stanzaId || '';
   if (quotedId) {
-    const entry = rvo.get(quotedId, { chat: m.chat });
-    if (!entry) return { error: 'Pesan yang di-reply bukan pesan sekali lihat yang tersimpan atau sudah kedaluwarsa.' };
+    const entry = rvo.get(quotedId, { chat: m.chat, chats: aliases });
+    if (!entry) {
+      console.warn(`⚠️ [RVO] lookup gagal (quote=ya, cache=${rvo.size()})`);
+      return { error: 'Pesan yang di-reply bukan pesan sekali lihat yang tersimpan, sudah kedaluwarsa, atau view-once dikirim dari akun sendiri lewat perangkat lain (isinya tidak diteruskan WhatsApp ke bot).' };
+    }
     return { entry };
   }
-  const latest = rvo.latest(m.chat);
-  if (!latest) return { error: 'Belum ada pesan sekali lihat yang tersimpan di chat ini.' };
+  const latest = rvo.latest(m.chat, { chats: aliases });
+  if (!latest) {
+    console.warn(`⚠️ [RVO] lookup gagal (quote=tidak, cache=${rvo.size()})`);
+    return { error: 'Belum ada pesan sekali lihat dari akun lain yang tersimpan di chat ini.' };
+  }
   return { entry: latest };
 }
 

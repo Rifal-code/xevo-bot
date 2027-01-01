@@ -1895,6 +1895,59 @@ async function main() {
     rvo.reset()
   })
 
+  await test('RVO: cocokkan chat LID/PN dan wrapper deviceSentMessage', async () => {
+    const lidMap = require('../lib/lid-map.js')
+    rvo.reset()
+    lidMap.reset()
+    const pn = '628123450777@s.whatsapp.net'
+    const lid = '123456789012345@lid'
+    const now = Date.now()
+    const entry = rvo.rememberIncoming({
+      key: { id: 'ALIAS1', remoteJid: pn, senderPn: pn, senderLid: lid },
+      chat: pn,
+      sender: pn,
+      fromMe: false,
+      message: {
+        deviceSentMessage: {
+          message: viewOnceMessage({
+            extendedTextMessage: { text: 'pesan lintas namespace' }
+          })
+        }
+      }
+    }, { now: now - 5000, ttlMs: 100000 })
+    assert.strictEqual(entry.kind, 'text')
+    assert.ok(entry.chatAliases.includes(pn) && entry.chatAliases.includes(lid))
+
+    const cmdMsg = {
+      key: { id: 'CMD1', remoteJid: lid, senderLid: lid, senderPn: pn },
+      chat: lid,
+      sender: lid,
+      fromMe: false,
+      isGroup: false
+    }
+    const aliases = rvo.messageAliases(cmdMsg)
+    assert.ok(aliases.includes(pn) && aliases.includes(lid))
+    assert.ok(rvo.get('ALIAS1', { chat: lid, chats: aliases, now, ttlMs: 100000 }), 'quote di namespace LID harus menemukan cache PN')
+    assert.strictEqual(rvo.latest(lid, { chats: aliases, now, ttlMs: 100000 }).id, 'ALIAS1')
+    assert.strictEqual(rvo.get('ALIAS1', { chat: '628999999999@s.whatsapp.net', now, ttlMs: 100000 }), null, 'chat lain tetap terisolasi')
+
+    const sent = []
+    const replies = []
+    await rvoPlugin.run({
+      conn: { sendMessage: async (chat, content, opts) => { sent.push({ chat, content, opts }) } },
+      m: { ...cmdMsg, quoted: { id: 'ALIAS1', sender: pn } },
+      args: [],
+      reply: async (text) => { replies.push(String(text)) }
+    })
+    assert.strictEqual(replies.length, 0)
+    assert.strictEqual(sent.length, 1)
+    assert.deepStrictEqual(sent[0].content, { text: 'pesan lintas namespace' })
+
+    assert.strictEqual(rvo.removeChat(lid), 1)
+    rvo.reset()
+    lidMap.reset()
+  })
+
   await test('RVO plugin: ambil teks terbaru, reply pesan lama, dan pesan error jelas', async () => {
     rvo.reset()
     const sent = []

@@ -101,6 +101,7 @@ function unwrapMessageContent(rawMsg) {
   let msg = rawMsg || {}
   for (let i = 0; i < 5; i++) {
     if (msg.ephemeralMessage?.message) msg = msg.ephemeralMessage.message
+    else if (msg.deviceSentMessage?.message) msg = msg.deviceSentMessage.message
     else if (msg.viewOnceMessage?.message) msg = msg.viewOnceMessage.message
     else if (msg.viewOnceMessageV2?.message) msg = msg.viewOnceMessageV2.message
     else if (msg.viewOnceMessageV2Extension?.message) msg = msg.viewOnceMessageV2Extension.message
