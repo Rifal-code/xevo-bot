@@ -32,6 +32,7 @@ const authState = require('./lib/auth-state.js')
 const { getDispatcher, isHeavyCommand, normalizeCommand } = require('./lib/task-queue.js')
 const lidMap = require('./lib/lid-map.js')
 const saweria = require('./lib/saweria.js')
+const rvo = require('./lib/rvo.js')
 let handleMessage = require('./Xevo.js')
 
 // RC-5: suppress libsignal key material (rootKey/chainKey/privKey) from logs.
@@ -520,6 +521,7 @@ function peekCommandText(m) {
     const next = msg.ephemeralMessage?.message ||
       msg.viewOnceMessage?.message ||
       msg.viewOnceMessageV2?.message ||
+      msg.viewOnceMessageV2Extension?.message ||
       msg.documentWithCaptionMessage?.message
     if (!next) break
     msg = next
@@ -1149,6 +1151,7 @@ async function _startSession(number, options = {}) {
           run: async () => {
             const processedMsg = await smsg(conn, m)
             if (!processedMsg) return
+            try { rvo.rememberIncoming(processedMsg) } catch { }
             if (commandName) {
               console.log(`📥 [CMD] .${commandName} (${maskNumber(number)}) lane=${priority}`)
             }

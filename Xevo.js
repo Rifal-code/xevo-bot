@@ -604,6 +604,8 @@ module.exports = async (conn, m) => {
           '│    _Stiker bubble Quote Chat WA_',
           '│ ⭔ *.toimg* [reply stiker]',
           '│    _Ubah stiker balik jadi foto_',
+          '│ ⭔ *.rvo* [reply pesan sekali lihat]',
+          '│    _Tampilkan ulang media/pesan view once_',
           '│ ⭔ *.tts* <teks>',
           '│    _Ubah teks jadi VN suara Google_',
           '│ ⭔ *.qr* <teks/link>',

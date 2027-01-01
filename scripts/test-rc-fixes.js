@@ -1798,6 +1798,232 @@ async function main() {
     }
   })
 
+  console.log('\n=== RVO (view once) ===')
+  const rvo = require('../lib/rvo.js')
+  const rvoPlugin = require('../plugins/tools/rvo.js')
+
+  const viewOnceMessage = (inner) => ({
+    viewOnceMessageV2: { message: inner }
+  })
+
+  await test('RVO: ekstrak foto, video, voice note, dan teks dari wrapper view once', () => {
+    const image = rvo.extractViewOnce(viewOnceMessage({
+      imageMessage: {
+        viewOnce: true,
+        mediaKey: 'k-image',
+        directPath: '/d/image',
+        url: 'https://mmg.whatsapp.net/img',
+        mimetype: 'image/jpeg',
+        caption: 'foto rahasia'
+      }
+    }))
+    assert.strictEqual(image.kind, 'image')
+    assert.strictEqual(image.mediaType, 'image')
+    assert.strictEqual(image.caption, 'foto rahasia')
+    assert.strictEqual(image.media.mediaKey, 'k-image')
+
+    const legacyVideo = rvo.extractViewOnce({
+      viewOnceMessage: {
+        message: {
+          videoMessage: {
+            mediaKey: 'k-video',
+            directPath: '/d/video',
+            mimetype: 'video/mp4',
+            seconds: 7
+          }
+        }
+      }
+    })
+    assert.strictEqual(legacyVideo.kind, 'video')
+    assert.strictEqual(legacyVideo.seconds, 7)
+
+    const voice = rvo.extractViewOnce({
+      viewOnceMessageV2Extension: {
+        message: {
+          audioMessage: {
+            mediaKey: 'k-audio',
+            directPath: '/d/audio',
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: true
+          }
+        }
+      }
+    })
+    assert.strictEqual(voice.kind, 'audio')
+    assert.strictEqual(voice.ptt, true)
+    assert.strictEqual(voice.mediaType, 'audio')
+
+    const text = rvo.extractViewOnce(viewOnceMessage({
+      extendedTextMessage: { text: '  pesan sekali lihat  ' }
+    }))
+    assert.strictEqual(text.kind, 'text')
+    assert.strictEqual(text.text, 'pesan sekali lihat')
+
+    assert.strictEqual(rvo.extractViewOnce({ conversation: 'chat biasa' }), null)
+    assert.strictEqual(rvo.extractViewOnce({ imageMessage: { viewOnce: false, mediaKey: 'k', url: 'u' } }), null)
+    assert.strictEqual(rvo.extractViewOnce(viewOnceMessage({ imageMessage: { caption: 'tanpa media' } })), null)
+  })
+
+  await test('RVO: cache per chat, TTL, batas entri, dan pembersihan', () => {
+    rvo.reset()
+    const makeMsg = (chat, id, inner) => ({
+      key: { id, remoteJid: chat, participant: '628111@s.whatsapp.net' },
+      chat,
+      sender: '628111@s.whatsapp.net',
+      message: viewOnceMessage(inner)
+    })
+    const imgInner = {
+      imageMessage: { viewOnce: true, mediaKey: 'k', directPath: '/d', mimetype: 'image/jpeg' }
+    }
+    const first = rvo.rememberIncoming(makeMsg('grupA@g.us', 'M1', imgInner), { now: 1000, ttlMs: 5000, maxEntries: 2 })
+    assert.strictEqual(first.kind, 'image')
+    rvo.rememberIncoming(makeMsg('grupB@g.us', 'M2', { extendedTextMessage: { text: 'kedua' } }), { now: 2000, ttlMs: 5000, maxEntries: 2 })
+    rvo.rememberIncoming(makeMsg('grupB@g.us', 'M3', { extendedTextMessage: { text: 'ketiga' } }), { now: 3000, ttlMs: 5000, maxEntries: 2 })
+
+    assert.strictEqual(rvo.size(), 2, 'entri tertua harus dibuang saat melebihi batas')
+    assert.strictEqual(rvo.get('M1', { chat: 'grupA@g.us', now: 3500, ttlMs: 5000 }), null)
+    assert.strictEqual(rvo.get('M2', { chat: 'grupB@g.us', now: 3500, ttlMs: 5000 }).text, 'kedua')
+    assert.strictEqual(rvo.get('M2', { chat: 'grupA@g.us', now: 3500, ttlMs: 5000 }), null, 'cache tidak boleh bocor antar-chat')
+    assert.strictEqual(rvo.latest('grupB@g.us', { now: 3500, ttlMs: 5000 }).text, 'ketiga')
+    assert.strictEqual(rvo.latest('grupA@g.us', { now: 3500, ttlMs: 5000 }), null)
+    assert.strictEqual(rvo.get('M3', { chat: 'grupB@g.us', now: 9000, ttlMs: 5000 }), null, 'TTL harus menghapus entri')
+
+    rvo.rememberIncoming(makeMsg('grupC@g.us', 'M4', imgInner), { now: 9000, ttlMs: 5000, maxEntries: 2 })
+    rvo.rememberIncoming(makeMsg('grupC@g.us', 'M5', imgInner), { now: 9001, ttlMs: 5000, maxEntries: 2 })
+    assert.strictEqual(rvo.removeChat('grupC@g.us'), 2)
+    assert.strictEqual(rvo.size(), 0)
+    rvo.reset()
+  })
+
+  await test('RVO plugin: ambil teks terbaru, reply pesan lama, dan pesan error jelas', async () => {
+    rvo.reset()
+    const sent = []
+    const conn = {
+      sendMessage: async (chat, content, opts) => { sent.push({ chat, content, opts }) }
+    }
+    const send = async (m) => {
+      const replies = []
+      await rvoPlugin.run({ conn, m, args: [], reply: async (text) => { replies.push(String(text)) } })
+      return replies.join('\n')
+    }
+    const chat = '628123456789@s.whatsapp.net'
+    const baseMsg = { chat, sender: chat, key: { id: 'CMD', remoteJid: chat } }
+
+    const emptyReply = await send(baseMsg)
+    assert.ok(emptyReply.includes('Belum ada pesan sekali lihat'))
+    assert.strictEqual(sent.length, 0)
+
+    rvo.rememberIncoming({
+      key: { id: 'VO1', remoteJid: chat },
+      chat,
+      sender: chat,
+      message: viewOnceMessage({ extendedTextMessage: { text: 'pesan pertama' } })
+    })
+    assert.strictEqual(await send(baseMsg), '')
+    assert.strictEqual(sent.length, 1)
+    assert.deepStrictEqual(sent[0].content, { text: 'pesan pertama' })
+
+    rvo.rememberIncoming({
+      key: { id: 'VO2', remoteJid: chat },
+      chat,
+      sender: chat,
+      message: viewOnceMessage({ extendedTextMessage: { text: 'pesan kedua' } })
+    })
+    assert.strictEqual(await send(baseMsg), '')
+    assert.deepStrictEqual(sent[1].content, { text: 'pesan kedua' })
+
+    assert.strictEqual(await send({ ...baseMsg, quoted: { id: 'VO1' } }), '')
+    assert.deepStrictEqual(sent[2].content, { text: 'pesan pertama' }, 'reply harus mengambil pesan yang di-quote')
+
+    const missingReply = await send({ ...baseMsg, quoted: { id: 'TIDAK-ADA' } })
+    assert.ok(missingReply.includes('bukan pesan sekali lihat'))
+    assert.strictEqual(sent.length, 3)
+
+    const otherChatReply = await send({ ...baseMsg, chat: '628000000000@s.whatsapp.net', quoted: { id: 'VO1' } })
+    assert.ok(otherChatReply.includes('bukan pesan sekali lihat'))
+    assert.strictEqual(sent.length, 3)
+    rvo.reset()
+  })
+
+  await test('RVO plugin: kirim ulang foto, video, dan voice note sebagai media biasa', async () => {
+    rvo.reset()
+    const originalDownload = rvo.download
+    const sample = Buffer.from('rvo-media-bytes')
+    rvo.download = async () => sample
+    const sent = []
+    const conn = {
+      sendMessage: async (chat, content, opts) => { sent.push({ chat, content, opts }) }
+    }
+    const chat = '628123456789@s.whatsapp.net'
+    const sendLatest = async () => {
+      const replies = []
+      await rvoPlugin.run({
+        conn,
+        m: { chat, sender: chat, key: { id: 'CMD', remoteJid: chat } },
+        args: [],
+        reply: async (text) => { replies.push(String(text)) }
+      })
+      return replies.join('\n')
+    }
+    const remember = (id, inner) => rvo.rememberIncoming({
+      key: { id, remoteJid: chat },
+      chat,
+      sender: chat,
+      message: viewOnceMessage(inner)
+    })
+
+    try {
+      remember('IMG', {
+        imageMessage: {
+          viewOnce: true,
+          mediaKey: 'k', directPath: '/d', mimetype: 'image/jpeg', caption: 'keterangan foto'
+        }
+      })
+      assert.strictEqual(await sendLatest(), '')
+      assert.strictEqual(sent[0].content.image, sample)
+      assert.strictEqual(sent[0].content.caption, 'keterangan foto')
+      assert.strictEqual(sent[0].content.mimetype, 'image/jpeg')
+
+      remember('VID', {
+        videoMessage: {
+          viewOnce: true,
+          mediaKey: 'k', directPath: '/d', mimetype: 'video/mp4', caption: 'keterangan video'
+        }
+      })
+      assert.strictEqual(await sendLatest(), '')
+      assert.strictEqual(sent[1].content.video, sample)
+      assert.strictEqual(sent[1].content.caption, 'keterangan video')
+      assert.strictEqual(sent[1].content.mimetype, 'video/mp4')
+
+      remember('AUD', {
+        audioMessage: {
+          mediaKey: 'k', directPath: '/d', mimetype: 'audio/ogg; codecs=opus', ptt: true
+        }
+      })
+      assert.strictEqual(await sendLatest(), '')
+      assert.strictEqual(sent[2].content.audio, sample)
+      assert.strictEqual(sent[2].content.ptt, true)
+      assert.strictEqual(sent[2].content.mimetype, 'audio/ogg; codecs=opus')
+    } finally {
+      rvo.download = originalDownload
+      rvo.reset()
+    }
+  })
+
+  await test('RVO: wiring engine, plugin loader, dan menu', () => {
+    const indexSrc = read('index.js')
+    assert.ok(indexSrc.includes("require('./lib/rvo.js')"))
+    assert.ok(indexSrc.includes('rvo.rememberIncoming(processedMsg)'))
+    const msgSrc = read('lib/msg.js')
+    assert.ok(msgSrc.includes('message.viewOnceMessage?.message'))
+    assert.ok(msgSrc.includes('message.viewOnceMessageV2Extension?.message'))
+    const xevoSrc = read('Xevo.js')
+    assert.ok(xevoSrc.includes('*.rvo*'))
+    const loader = require('../lib/plugin-loader.js')
+    assert.strictEqual(loader.commands.get('rvo'), rvoPlugin)
+    assert.strictEqual(loader.aliases.get('viewonce'), rvoPlugin)
+  })
+
   await saweria.flushProcessing().catch(() => { })
   for (const p of [saweriaPath, donorBadgePath, donasiPluginPath, saweriaPluginPath]) delete require.cache[p]
   delete process.env.SAWERIA_DB_PATH
