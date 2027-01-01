@@ -1069,10 +1069,18 @@ async function _startSession(number, options = {}) {
       const incoming = chatUpdate?.messages || []
 
       // Diagnosa RVO: catat setiap view-once yang benar-benar sampai ke socket,
-      // sebelum disaring oleh dedup/timestamp/tipe upsert.
+      // termasuk stub gagal dekripsi dan mode debug setelah perintah .rvo.
+      const rvoDebug = rvo.isDebugEnabled(number)
       for (const raw of incoming) {
-        if (rvo.isViewOnceCandidate(raw)) {
-          console.warn(`👁️ [RVO] mentah masuk type=${upType} ${rvo.describeMessage(raw)} (${maskNumber(number)})`)
+        const candidate = rvo.isViewOnceCandidate(raw)
+        const cipherStub = raw?.messageStubType === 2
+        const stubText = Array.isArray(raw?.messageStubParameters) && raw.messageStubParameters.length
+          ? maskText(raw.messageStubParameters.slice(0, 2).join('; ')).slice(0, 180)
+          : ''
+        if (candidate || cipherStub || rvoDebug) {
+          const tag = candidate ? 'mentah masuk' : cipherStub ? 'stub ciphertext' : 'debug msg'
+          const log = candidate || cipherStub ? console.warn : console.log
+          log(`👁️ [RVO] ${tag} type=${upType} ${rvo.describeMessage(raw)}${stubText ? ` stubText=${stubText}` : ''} (${maskNumber(number)})`)
         }
       }
 

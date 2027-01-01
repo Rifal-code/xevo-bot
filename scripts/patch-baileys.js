@@ -161,6 +161,37 @@ const patches = [
     already: 'PECADO PATCH (pdo-guard)',
   },
   {
+    name: 'RVO: log & guard unavailable view_once placeholder (messages-recv.js)',
+    file: path.join(LIB, 'Socket', 'messages-recv.js'),
+    from: "        if (getBinaryNodeChild(node, 'unavailable') && !encNode) {\n" +
+        "            await sendMessageAck(node);\n" +
+        "            const { key } = decodeMessageNode(node, authState.creds.me.id, authState.creds.me.lid || '').fullMessage;\n" +
+        "            response = await requestPlaceholderResend(key);\n" +
+        "            if (response === 'RESOLVED') {\n" +
+        "                return;\n" +
+        "            }\n" +
+        "            logger.debug('received unavailable message, acked and requested resend from phone');\n" +
+        "        }\n",
+    to: "        if (getBinaryNodeChild(node, 'unavailable') && !encNode) {\n" +
+        "            // PECADO PATCH (rvo-unavailable): surface placeholders (incl. view_once)\n" +
+        "            // and keep a failed PDO request from silently dropping the stanza.\n" +
+        "            const unavailableNode = getBinaryNodeChild(node, 'unavailable');\n" +
+        "            console.warn(`👁️ [RVO] stanza unavailable type=${unavailableNode?.attrs?.type || '-'} id=${node.attrs.id || '-'}`);\n" +
+        "            await sendMessageAck(node);\n" +
+        "            const { key } = decodeMessageNode(node, authState.creds.me.id, authState.creds.me.lid || '').fullMessage;\n" +
+        "            try {\n" +
+        "                response = await requestPlaceholderResend(key);\n" +
+        "            } catch (error) {\n" +
+        "                console.warn(`⚠️ [RVO] request placeholder resend gagal: ${String(error?.message || error).replace(/\\d{8,15}/g, '****')}`);\n" +
+        "            }\n" +
+        "            if (response === 'RESOLVED') {\n" +
+        "                return;\n" +
+        "            }\n" +
+        "            logger.debug('received unavailable message, acked and requested resend from phone');\n" +
+        "        }\n",
+    already: 'PECADO PATCH (rvo-unavailable)',
+  },
+  {
     name: 'ws close: preserve raw close code/reason for 428 diagnostics (socket.js)',
     file: path.join(LIB, 'Socket', 'socket.js'),
     from: "    ws.on('close', () => end(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed })));\n",

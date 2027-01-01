@@ -829,6 +829,7 @@ async function main() {
     assert.ok(src.includes('ws.on(\'CB:status\''), 'status handler must be registered')
     assert.ok(src.includes("onUnexpectedError(error, 'handling retry request')"), 'retryMutex rejection must be caught')
     assert.ok(src.includes('PECADO PATCH (pdo-guard)'), 'PDO failure must not abort retry receipt')
+    assert.ok(src.includes('PECADO PATCH (rvo-unavailable)'), 'unavailable view-once placeholders must be logged/guarded')
     assert.ok(src.includes('PECADO PATCH (ws-close-info)'), 'raw ws close info must be preserved')
     const recvPath = path.join(ROOT, 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js')
     const socketPath = path.join(ROOT, 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'socket.js')
@@ -837,6 +838,7 @@ async function main() {
     assert.ok(recvSrc.includes("ws.on('CB:status'"), 'installed Baileys must ack status stanzas')
     assert.ok(recvSrc.includes("handling retry request"), 'installed Baileys must catch retryMutex rejection')
     assert.ok(recvSrc.includes('PECADO PATCH (pdo-guard)'), 'installed Baileys must guard PDO failure')
+    assert.ok(recvSrc.includes('PECADO PATCH (rvo-unavailable)'), 'installed Baileys must log unavailable placeholders')
     if (fs.existsSync(socketPath)) {
       assert.ok(fs.readFileSync(socketPath, 'utf8').includes('closeCode: code'), 'installed Baileys must record ws close code')
     }
@@ -1888,6 +1890,12 @@ async function main() {
       message: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true } } } }
     })
     assert.ok(wrapped.includes('viewOnceMessageV2') && wrapped.includes('chat=pn'))
+
+    rvo.reset()
+    assert.strictEqual(rvo.enableDebug('628123456789:4@s.whatsapp.net'), true)
+    assert.strictEqual(rvo.isDebugEnabled('628123456789'), true)
+    assert.strictEqual(rvo.isDebugEnabled('628999999999'), false)
+    rvo.reset()
   })
 
   await test('RVO: cache per chat, TTL, batas entri, dan pembersihan', () => {

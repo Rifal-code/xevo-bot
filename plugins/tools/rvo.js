@@ -30,6 +30,7 @@ module.exports = {
   usage: '.rvo (reply pesan sekali lihat, atau kirim .rvo untuk mengambil yang terakhir di chat ini)',
 
   async run({ conn, m, reply }) {
+    rvo.enableDebug(conn?.user?.id || conn?.user?.lid || conn?.user?.jid);
     const found = resolveEntry(m);
     if (found.error) {
       return reply(`👁️ *RVO — SEKALI LIHAT*\n\n⚠️ ${found.error}\n_Kirim/reply pesan sekali lihat lalu ketik \`.rvo\`._`);
