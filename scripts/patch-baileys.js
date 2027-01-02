@@ -191,6 +191,117 @@ const patches = [
         "        }\n",
     already: 'PECADO PATCH (rvo-unavailable)',
   },
+  // WhatsApp only fans out view-once payloads to companions registered as an
+  // Android phone. QadeerXTech Baileys (v7) reports that using the browser
+  // tuple ['Chrome', 'Android', '15'] with an Android registration payload and
+  // UserAgent makes view-once messages arrive directly instead of as
+  // `unavailable type=view_once` placeholders. Keep upstream's generic OS
+  // versions ('0.1') to avoid the 516 stream error seen with real versions.
+  {
+    name: 'android companion: Browsers.androidPhone preset (generics.js)',
+    file: path.join(LIB, 'Utils', 'generics.js'),
+    from: "    windows: browser => ['Windows', browser, '10.0.22631'],\n",
+    to: "    windows: browser => ['Windows', browser, '10.0.22631'],\n" +
+        "    // PECADO PATCH (android-companion-browsers): browser-first tuple for Android.\n" +
+        "    androidPhone: browser => [browser, 'Android', '15'],\n",
+    already: 'PECADO PATCH (android-companion-browsers)',
+  },
+  {
+    name: 'android companion: UserAgent platform/device (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "const getUserAgent = (config) => {\n" +
+        "    return {\n" +
+        "        appVersion: {\n" +
+        "            primary: config.version[0],\n" +
+        "            secondary: config.version[1],\n" +
+        "            tertiary: config.version[2]\n" +
+        "        },\n" +
+        "        platform: proto.ClientPayload.UserAgent.Platform.WEB,\n" +
+        "        releaseChannel: proto.ClientPayload.UserAgent.ReleaseChannel.RELEASE,\n" +
+        "        osVersion: '0.1',\n" +
+        "        device: 'Desktop',\n" +
+        "        osBuildNumber: '0.1',\n",
+    to: "const getUserAgent = (config) => {\n" +
+        "    // PECADO PATCH (android-companion-ua): identify as Android phone for view-once fanout.\n" +
+        "    const isAndroid = String(config.browser[1] || '').toLocaleLowerCase().includes('android');\n" +
+        "    return {\n" +
+        "        appVersion: {\n" +
+        "            primary: config.version[0],\n" +
+        "            secondary: config.version[1],\n" +
+        "            tertiary: config.version[2]\n" +
+        "        },\n" +
+        "        platform: isAndroid\n" +
+        "            ? proto.ClientPayload.UserAgent.Platform.ANDROID\n" +
+        "            : proto.ClientPayload.UserAgent.Platform.WEB,\n" +
+        "        releaseChannel: proto.ClientPayload.UserAgent.ReleaseChannel.RELEASE,\n" +
+        "        osVersion: '0.1',\n" +
+        "        device: isAndroid ? 'Android' : 'Desktop',\n" +
+        "        osBuildNumber: '0.1',\n",
+    already: 'PECADO PATCH (android-companion-ua)',
+  },
+  {
+    name: 'android companion: omit webInfo payload (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "    payload.webInfo = getWebInfo(config);\n    return payload;\n",
+    to: "    // PECADO PATCH (android-companion-webinfo): Android companions do not send webInfo.\n" +
+        "    if (!String(config.browser[1] || '').toLocaleLowerCase().includes('android')) {\n" +
+        "        payload.webInfo = getWebInfo(config);\n" +
+        "    }\n" +
+        "    return payload;\n",
+    already: 'PECADO PATCH (android-companion-webinfo)',
+  },
+  {
+    name: 'android companion: DeviceProps platformType ANDROID_PHONE (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "const getPlatformType = (platform) => {\n" +
+        "    const platformType = platform.toUpperCase();\n" +
+        "    return (proto.DeviceProps.PlatformType[platformType] ||\n" +
+        "        proto.DeviceProps.PlatformType.DESKTOP);\n" +
+        "};\n",
+    to: "const getPlatformType = (platform) => {\n" +
+        "    const platformType = platform.toUpperCase();\n" +
+        "    // PECADO PATCH (android-companion-platform): enum has ANDROID_PHONE, not ANDROID.\n" +
+        "    if (platformType === 'ANDROID') {\n" +
+        "        return proto.DeviceProps.PlatformType.ANDROID_PHONE;\n" +
+        "    }\n" +
+        "    return (proto.DeviceProps.PlatformType[platformType] ||\n" +
+        "        proto.DeviceProps.PlatformType.DESKTOP);\n" +
+        "};\n",
+    already: 'PECADO PATCH (android-companion-platform)',
+  },
+  {
+    name: 'android companion: DeviceProps app version (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "        platformType: getPlatformType(config.browser[1]),\n" +
+        "        requireFullSync: config.syncFullHistory,\n",
+    to: "        platformType: getPlatformType(config.browser[1]),\n" +
+        "        requireFullSync: config.syncFullHistory,\n" +
+        "        // PECADO PATCH (android-companion-reg): Android companion app version.\n" +
+        "        version: { primary: 10, secondary: 15, tertiary: 7 },\n",
+    already: 'PECADO PATCH (android-companion-reg)',
+  },
+  {
+    name: 'android companion: pairing platform id/display (socket.js)',
+    file: path.join(LIB, 'Socket', 'socket.js'),
+    from: "                            content: getPlatformId(browser[1])\n" +
+        "                        },\n" +
+        "                        {\n" +
+        "                            tag: 'companion_platform_display',\n" +
+        "                            attrs: {},\n" +
+        "                            content: `${browser[1]} (${browser[0]})`\n",
+    to: "                            // PECADO PATCH (android-companion-pairing): Android tuple is\n" +
+        "                            // ['Chrome', 'Android', '15']; resolve web client from browser[0]\n" +
+        "                            // and keep display as \"Browser (OS)\" or server rejects the code.\n" +
+        "                            content: getPlatformId(String(browser[1] || '').toLocaleLowerCase().includes('android') ? browser[0] : browser[1])\n" +
+        "                        },\n" +
+        "                        {\n" +
+        "                            tag: 'companion_platform_display',\n" +
+        "                            attrs: {},\n" +
+        "                            content: String(browser[1] || '').toLocaleLowerCase().includes('android')\n" +
+        "                                ? `${browser[0]} (${browser[1]})`\n" +
+        "                                : `${browser[1]} (${browser[0]})`\n",
+    already: 'PECADO PATCH (android-companion-pairing)',
+  },
   {
     name: 'ws close: preserve raw close code/reason for 428 diagnostics (socket.js)',
     file: path.join(LIB, 'Socket', 'socket.js'),

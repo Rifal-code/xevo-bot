@@ -9,8 +9,14 @@ const baileys = require('@whiskeysockets/baileys')
 const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } = baileys
 const Browsers = baileys.Browsers || {
   windows: (name = 'Chrome') => ['Windows', name, '10.0.22631'],
-  ubuntu: (name = 'Chrome') => ['Ubuntu', name, '22.04.4']
+  ubuntu: (name = 'Chrome') => ['Ubuntu', name, '22.04.4'],
+  androidPhone: (name = 'Chrome') => [name, 'Android', '15']
 }
+// WhatsApp only fans view-once payloads to companions registered as an Android
+// phone; browser-first tuple matches the patched androidPhone behavior.
+const SESSION_BROWSER = typeof Browsers.androidPhone === 'function'
+  ? Browsers.androidPhone('Chrome')
+  : ['Chrome', 'Android', '15']
 const pino = require('pino')
 const { Boom } = require('@hapi/boom')
 const { smsg, makeWASocket: makeWASocketSimple } = require('./lib/msg.js')
@@ -854,7 +860,7 @@ async function _startSession(number, options = {}) {
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
     qrTimeout: 300000, // 5 menit: cegah Baileys membunuh soket pairing di detik 80 akibat QR refs habis (408)
-    browser: Browsers.ubuntu('Chrome'),
+    browser: SESSION_BROWSER,
     auth: state,
     markOnlineOnConnect: false,
     syncFullHistory: false,

@@ -843,6 +843,61 @@ async function main() {
       assert.ok(fs.readFileSync(socketPath, 'utf8').includes('closeCode: code'), 'installed Baileys must record ws close code')
     }
   })
+  await test('patch-baileys registers sessions as Android companion for view-once fanout', async () => {
+    const src = read('scripts/patch-baileys.js')
+    assert.ok(src.includes('PECADO PATCH (android-companion-browsers)'), 'androidPhone preset patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-ua)'), 'Android UserAgent patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-webinfo)'), 'Android webInfo omission patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-platform)'), 'ANDROID_PHONE platform patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-reg)'), 'Android registration version patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-pairing)'), 'Android pairing display patch missing')
+    const indexSrc = read('index.js')
+    assert.ok(indexSrc.includes("androidPhone: (name = 'Chrome') => [name, 'Android', '15']"), 'fallback androidPhone preset missing')
+    assert.ok(indexSrc.includes('browser: SESSION_BROWSER'), 'socket must use the Android companion browser')
+    assert.ok(!indexSrc.includes("browser: Browsers.ubuntu('Chrome')"), 'old Ubuntu browser must not remain')
+
+    const baileysLib = path.join(ROOT, 'node_modules', '@whiskeysockets', 'baileys', 'lib')
+    const validatePath = path.join(baileysLib, 'Utils', 'validate-connection.js')
+    const socketPath = path.join(baileysLib, 'Socket', 'socket.js')
+    const genericsPath = path.join(baileysLib, 'Utils', 'generics.js')
+    const protoPath = path.join(ROOT, 'node_modules', '@whiskeysockets', 'baileys', 'WAProto', 'index.js')
+    if (!fs.existsSync(validatePath)) return // dependencies not installed
+    const genericsSrc = fs.readFileSync(genericsPath, 'utf8')
+    assert.ok(genericsSrc.includes("androidPhone: browser => [browser, 'Android', '15']"), 'installed Browsers.androidPhone missing')
+    const validateSrc = fs.readFileSync(validatePath, 'utf8')
+    assert.ok(validateSrc.includes('PECADO PATCH (android-companion-ua)'), 'installed Android UserAgent patch missing')
+    assert.ok(validateSrc.includes('proto.ClientPayload.UserAgent.Platform.ANDROID'), 'installed UserAgent must use ANDROID')
+    assert.ok(validateSrc.includes('PECADO PATCH (android-companion-reg)'), 'installed Android registration patch missing')
+    const socketSrc = fs.readFileSync(socketPath, 'utf8')
+    assert.ok(socketSrc.includes('PECADO PATCH (android-companion-pairing)'), 'installed Android pairing patch missing')
+    assert.ok(socketSrc.includes('${browser[0]} (${browser[1]})'), 'installed pairing display must be Browser (OS) for Android')
+
+    const { pathToFileURL } = require('url')
+    const validate = await import(pathToFileURL(validatePath).href)
+    const { proto } = await import(pathToFileURL(protoPath).href)
+    const config = {
+      version: [2, 3000, 1056449320],
+      browser: ['Chrome', 'Android', '15'],
+      syncFullHistory: false,
+      countryCode: 'ID'
+    }
+    const login = validate.generateLoginNode('628123456789:4@s.whatsapp.net', config)
+    assert.strictEqual(login.userAgent.platform, proto.ClientPayload.UserAgent.Platform.ANDROID)
+    assert.strictEqual(login.userAgent.device, 'Android')
+    assert.ok(!login.webInfo, 'Android login payload must omit webInfo')
+    const reg = validate.generateRegistrationNode({
+      registrationId: 1,
+      signedPreKey: { keyId: 1, keyPair: { public: Buffer.alloc(32) }, signature: Buffer.alloc(64) },
+      signedIdentityKey: { public: Buffer.alloc(32) }
+    }, config)
+    assert.strictEqual(reg.userAgent.platform, proto.ClientPayload.UserAgent.Platform.ANDROID)
+    assert.ok(!reg.webInfo, 'Android registration payload must omit webInfo')
+    const props = proto.DeviceProps.decode(reg.devicePairingData.deviceProps)
+    assert.strictEqual(props.platformType, proto.DeviceProps.PlatformType.ANDROID_PHONE)
+    assert.strictEqual(props.version.primary, 10)
+    assert.strictEqual(props.version.secondary, 15)
+    assert.strictEqual(props.version.tertiary, 7)
+  })
   await test('offline reconnect messages are processed while stale backlog stays dropped', () => {
     const src = read('index.js')
     assert.ok(src.includes("chatUpdate.type !== 'notify' && chatUpdate.type !== 'append'"), 'offline append messages must be accepted')
